@@ -1,17 +1,25 @@
 <script setup>
-import { onMounted, watch } from "vue";
+import { onMounted, onBeforeUnmount, watch, ref } from "vue";
 import { useRouter, useRoute } from "vue-router";
-import { ref } from "vue";
-import { session, loadSession, logout, isAdmin, canWrite, isViewer } from "./store";
+import { session, loadSession, refreshSession, resetSession, logout, isViewer, roleLabel } from "./store";
 import { get } from "./api";
 import Login from "./views/Login.vue";
 import Setup from "./views/Setup.vue";
+import Bind from "./views/Bind.vue";
+import ForgotPassword from "./views/ForgotPassword.vue";
+import EmailRequired from "./views/EmailRequired.vue";
+import EmailVerifyForm from "./components/EmailVerifyForm.vue";
 
 const router = useRouter();
 const route = useRoute();
 const version = ref("");
-const setupNeeded = ref(false);
-const setupChecked = ref(false);
+const statusLoaded = ref(false);
+const bootstrapRequired = ref(false);
+const emailEnabled = ref(false);
+const authMode = ref("login");
+const authNotice = ref("");
+const reminderOpen = ref(false);
+let poller = null;
 
 // 每个页面允许的角色
 const ALLOWED = {
@@ -41,34 +49,67 @@ const NAV = [
   { name: "settings", label: "设置" }
 ];
 
-onMounted(async () => {
-  // 先查是否需要首次初始化：需要的话不加载会话、直接进安装页
+async function loadAuthStatus() {
   try {
-    const state = await get("/api/setup");
-    setupNeeded.value = !!state.needed;
+    const state = await get("/api/auth/status");
+    bootstrapRequired.value = !!state.bootstrapRequired;
+    emailEnabled.value = !!state.emailServiceEnabled;
   } catch {
-    setupNeeded.value = false;
+    bootstrapRequired.value = false;
   }
-  setupChecked.value = true;
-  if (!setupNeeded.value) {
+}
+
+async function onAuthed() {
+  authNotice.value = "";
+  authMode.value = "login";
+  await loadSession(false);
+}
+
+function onSwitch(mode) {
+  authNotice.value = "";
+  authMode.value = mode;
+}
+
+function onResetDone(message) {
+  authNotice.value = message || "密码已重置，请使用令牌 + 密码登录";
+  authMode.value = "login";
+}
+
+async function onBootstrapDone() {
+  bootstrapRequired.value = false;
+  authMode.value = "login";
+  await loadSession();
+}
+
+onMounted(async () => {
+  await loadAuthStatus();
+  statusLoaded.value = true;
+  if (!bootstrapRequired.value) {
     await loadSession();
+    if (session.authed && session.emailReminderDue) reminderOpen.value = true;
   }
   get("/api/health").then((h) => { version.value = h.version || ""; }).catch(() => {});
   window.addEventListener("auth:expired", () => {
-    session.authed = false;
+    resetSession();
+    reminderOpen.value = false;
+    authMode.value = "login";
   });
+  window.addEventListener("auth:email-required", () => { refreshSession(); });
+  // 每分钟静默拉一次身份：后端会在「距上次提醒满 1 小时」时返回 emailReminderDue=true
+  poller = setInterval(async () => {
+    if (session.authed) {
+      await refreshSession();
+      if (session.emailReminderDue && !session.emailVerificationRequired) reminderOpen.value = true;
+    }
+  }, 60000);
 });
 
-function onSetupDone() {
-  setupNeeded.value = false;
-  // 把刚建的管理员账号填进登录框，用户只差一步收验证码
-  loadSession();
-}
+onBeforeUnmount(() => poller && clearInterval(poller));
 
 watch(
-  [() => route.name, () => session.role, () => session.authed],
+  () => [route.name, session.role, session.authed, session.emailVerificationRequired],
   () => {
-    if (!session.authed) return;
+    if (!session.authed || session.emailVerificationRequired) return;
     const roles = ALLOWED[route.name] || ["admin"];
     if (!roles.includes(session.role)) router.replace({ name: "dash" });
   },
@@ -86,48 +127,90 @@ function go(name) {
 
 async function doLogout() {
   await logout();
+  reminderOpen.value = false;
+  authNotice.value = "";
+  authMode.value = "login";
   router.push({ name: "dash" });
+}
+
+async function onReminderVerified() {
+  reminderOpen.value = false;
+  await refreshSession();
 }
 </script>
 
 <template>
-  <div v-if="!session.ready && !setupChecked" class="booting">加载中…</div>
+  <div v-if="!statusLoaded" class="booting">加载中…</div>
 
-  <Setup v-else-if="setupNeeded" @done="onSetupDone" />
+  <Setup v-else-if="bootstrapRequired" @done="onBootstrapDone" />
 
-  <div v-else-if="!session.ready" class="booting">加载中…</div>
+  <template v-else>
+    <div v-if="!session.ready" class="booting">加载中…</div>
 
-  <Login v-else-if="!session.authed" />
+    <template v-else-if="!session.authed">
+      <Login
+        v-if="authMode === 'login'"
+        :email-enabled="emailEnabled"
+        :notice="authNotice"
+        @switch="onSwitch"
+      />
+      <Bind v-else-if="authMode === 'bind'" @back="onSwitch('login')" @done="onAuthed" @reset-done="onResetDone" />
+      <ForgotPassword
+        v-else-if="authMode === 'forgot'"
+        :email-enabled="emailEnabled"
+        @back="onSwitch('login')"
+        @reset-done="onResetDone"
+      />
+    </template>
 
-  <div v-else class="shell">
-    <aside class="side">
-      <div class="side-brand">
-        站点状态
-        <span>事件 · 公告 · 维护 · 节点</span>
+    <EmailRequired v-else-if="session.emailVerificationRequired" />
+
+    <div v-else class="shell">
+      <aside class="side">
+        <div class="side-brand">
+          站点状态
+          <span>事件 · 公告 · 维护 · 节点</span>
+        </div>
+
+        <nav>
+          <button
+            v-for="item in NAV.filter(visible)"
+            :key="item.name"
+            :class="{ on: route.name === item.name }"
+            @click="go(item.name)"
+          >{{ item.label }}</button>
+        </nav>
+
+        <div class="side-foot">
+          <div class="side-user">
+            {{ session.username }}
+            <span class="side-role">{{ roleLabel(session.role) }}</span>
+          </div>
+          <button class="link" @click="doLogout">退出登录</button>
+          <a href="/" target="_blank" rel="noopener">查看站点 ›</a>
+          <span class="ver">v{{ version }}</span>
+        </div>
+      </aside>
+
+      <main class="content">
+        <div v-if="isViewer()" class="readonly-note">
+          当前账号为<strong>只读</strong>，只能查看概览。需要操作请联系管理员。
+        </div>
+        <router-view />
+      </main>
+    </div>
+
+    <!-- 管理员邮箱提醒：SMTP 已开启且管理员未验证邮箱时，首次提示后每满 1 小时再次提示 -->
+    <div v-if="reminderOpen && session.authed && !session.emailVerificationRequired" class="modal-mask" role="dialog" aria-modal="true" aria-labelledby="reminder-title">
+      <div class="modal-card reminder-card">
+        <div class="auth-brand">Watchpost <span>/ 哨塔</span></div>
+        <h2 id="reminder-title">完善管理员邮箱</h2>
+        <p class="modal-sub">管理员不强制验证邮箱，可以继续使用后台。绑定并验证邮箱后可用于接收告警，以及以后通过邮箱重置密码。未验证前系统每小时提醒一次。</p>
+        <EmailVerifyForm :initial-email="session.email" @verified="onReminderVerified" />
+        <div class="row-actions spaced-top">
+          <button type="button" class="link-btn" @click="reminderOpen = false">稍后提醒（1 小时后）</button>
+        </div>
       </div>
-
-      <nav>
-        <button
-          v-for="item in NAV.filter(visible)"
-          :key="item.name"
-          :class="{ on: route.name === item.name }"
-          @click="go(item.name)"
-        >{{ item.label }}</button>
-      </nav>
-
-      <div class="side-foot">
-        <div class="side-user">{{ session.email }}</div>
-        <button class="link" @click="doLogout">退出登录</button>
-        <a href="/" target="_blank" rel="noopener">查看站点 ›</a>
-        <span class="ver">v{{ version }}</span>
-      </div>
-    </aside>
-
-    <main class="content">
-      <div v-if="isViewer()" class="readonly-note">
-        当前账号为<strong>只读</strong>，只能查看概览。需要操作请联系管理员。
-      </div>
-      <router-view />
-    </main>
-  </div>
+    </div>
+  </template>
 </template>

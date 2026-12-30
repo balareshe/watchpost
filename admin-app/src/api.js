@@ -19,8 +19,14 @@ export async function api(method, path, body) {
   if (res.status === 401) {
     window.dispatchEvent(new CustomEvent("auth:expired"));
   }
+  if (res.status === 403 && data.code === "EMAIL_REQUIRED") {
+    window.dispatchEvent(new CustomEvent("auth:email-required"));
+  }
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    const error = new Error(data.error || data.message || `HTTP ${res.status}`);
+    error.status = res.status;
+    error.code = data.code || "";
+    throw error;
   }
   return data;
 }

@@ -16,7 +16,10 @@ jobs:
           python-version: "3.12"
       - name: 语法检查
         run: |
-          python -m py_compile server/app.py server/watch.py collector/collect.py
+          python -m py_compile server/app.py server/auth_core.py server/mail_templates.py server/token_tool.py server/watch.py collector/collect.py
+      - name: 认证与邮件模板单元测试
+        run: |
+          python -m unittest discover -s tests -v
       - name: 启动 API 冒烟
         run: |
           mkdir -p /tmp/data

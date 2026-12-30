@@ -1,78 +1,49 @@
 <script setup>
-import { ref, onMounted, onBeforeUnmount } from "vue";
+import { ref } from "vue";
 import { post } from "../api";
-import { login } from "../store";
+import { loadSession } from "../store";
 
-const email = ref(localStorage.getItem("status_admin_email") || "");
-const code = ref("");
+defineProps({
+  emailEnabled: { type: Boolean, default: false },
+  notice: { type: String, default: "" }
+});
+const emit = defineEmits(["switch"]);
+
+const username = ref("");
+const password = ref("");
+const token = ref("");
+const showPassword = ref(false);
+const busy = ref(false);
 const note = ref("");
 const ok = ref(false);
-const busy = ref(false);
-const cooldown = ref(0);
-let timer = null;
-
-onMounted(() => {
-  if (email.value) sendCode();
-});
-
-onBeforeUnmount(() => timer && clearInterval(timer));
 
 function setNote(text, good) {
   note.value = text || "";
   ok.value = !!good;
 }
 
-function tick() {
-  timer && clearInterval(timer);
-  timer = setInterval(() => {
-    cooldown.value -= 1;
-    if (cooldown.value <= 0) {
-      clearInterval(timer);
-      timer = null;
-    }
-  }, 1000);
-}
-
-async function sendCode() {
-  if (busy.value || cooldown.value > 0) return;
-  if (!email.value) {
-    setNote("请填写邮箱", false);
+async function submit() {
+  if (busy.value) return;
+  const name = username.value.trim();
+  const code = token.value.trim();
+  if (!name || !password.value) {
+    setNote("请输入用户名和密码", false);
+    return;
+  }
+  if (!/^\d{5}$/.test(code)) {
+    setNote("请输入令牌工具签发的 5 位数字登录令牌", false);
     return;
   }
   busy.value = true;
+  setNote("", false);
   try {
-    const res = await post("/api/auth/request-code", { email: email.value.trim() });
-    setNote(res.message || "验证码已发送", true);
-    localStorage.setItem("status_admin_email", email.value.trim());
-    if (res.devCode) {
-      setNote("开发模式验证码：" + res.devCode, true);
-      code.value = res.devCode;
-    }
-    cooldown.value = 60;
-    tick();
+    await post("/api/auth/login", { username: name, password: password.value, token: code });
+    password.value = "";
+    token.value = "";
+    await loadSession();
   } catch (e) {
-    const wait = /(\d+)\s*秒后再试/.exec(e.message);
-    if (wait) {
-      cooldown.value = parseInt(wait[1], 10);
-      tick();
-    }
-    setNote(e.message, false);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function doLogin() {
-  if (!email.value || !code.value) {
-    setNote("请填写邮箱和验证码", false);
-    return;
-  }
-  busy.value = true;
-  try {
-    await login(email.value.trim(), code.value.trim());
-    setNote("", false);
-  } catch (e) {
-    setNote(e.message, false);
+    setNote(e.message || "登录失败", false);
+    token.value = "";
   } finally {
     busy.value = false;
   }
@@ -80,34 +51,73 @@ async function doLogin() {
 </script>
 
 <template>
-  <div class="login-wrap">
-    <div class="login-card">
+  <div class="login-wrap auth-bg">
+    <div class="auth-card">
+      <div class="auth-brand">Watchpost <span>/ 哨塔</span></div>
       <h1>站点后台登录</h1>
-      <p class="sub">使用管理员邮箱接收验证码</p>
+      <p class="sub">令牌 + 密码双因素验证 · 每次登录都需要新的登录令牌</p>
 
-      <label>邮箱</label>
-      <div class="login-step">
-        <input v-model="email" type="text" placeholder="you@example.com" autocomplete="username" />
-        <button :disabled="busy || cooldown > 0" @click="sendCode">
-          {{ cooldown > 0 ? cooldown + "s 后重发" : "发送验证码" }}
-        </button>
-      </div>
+      <div v-if="notice" class="auth-notice ok" role="status">{{ notice }}</div>
 
-      <label>验证码</label>
-      <div class="login-step">
+      <form @submit.prevent="submit">
+        <label for="login-username">用户名</label>
         <input
-          v-model="code"
+          id="login-username"
+          v-model="username"
+          type="text"
+          autocomplete="username"
+          autocapitalize="none"
+          spellcheck="false"
+          maxlength="32"
+          placeholder="后台账号用户名"
+          @input="note = ''"
+        />
+
+        <label for="login-password">密码</label>
+        <div class="field-row">
+          <input
+            id="login-password"
+            v-model="password"
+            :type="showPassword ? 'text' : 'password'"
+            autocomplete="current-password"
+            placeholder="后台账号密码"
+            @input="note = ''"
+          />
+          <button type="button" class="ghost" @click="showPassword = !showPassword">
+            {{ showPassword ? "隐藏" : "显示" }}
+          </button>
+        </div>
+
+        <label for="login-token">登录令牌（5 位数字）</label>
+        <input
+          id="login-token"
+          v-model="token"
+          class="code-input token-look"
           type="text"
           inputmode="numeric"
-          maxlength="6"
-          placeholder="6 位数字"
+          pattern="[0-9]*"
+          maxlength="5"
           autocomplete="one-time-code"
-          @keydown.enter="doLogin"
+          placeholder="00000"
+          @input="note = ''"
         />
-        <button class="primary" :disabled="busy" @click="doLogin">登录</button>
-      </div>
+        <p class="field-hint">登录令牌由管理员或令牌工具临时签发：一次性、默认 5 分钟内有效。</p>
 
-      <div class="login-note" :class="{ ok: ok, err: note && !ok }">{{ note }}</div>
+        <button class="primary auth-submit" type="submit" :disabled="busy">
+          {{ busy ? "正在验证…" : "登录后台" }}
+        </button>
+      </form>
+
+      <div class="login-note" :class="ok ? 'ok' : 'err'" role="status">{{ note }}</div>
+
+      <div class="auth-links">
+        <button type="button" class="link-btn" @click="emit('switch', 'bind')">首次绑定 / 邀请令牌</button>
+        <span class="dot-sep">·</span>
+        <button type="button" class="link-btn" @click="emit('switch', 'forgot')">忘记密码？</button>
+      </div>
+      <p class="auth-foot">
+        {{ emailEnabled ? "邮箱服务已开启：新成员首次登录后必须绑定并验证邮箱。" : "邮箱服务未开启：不进行邮箱验证，管理员也不会收到提醒。" }}
+      </p>
     </div>
   </div>
 </template>

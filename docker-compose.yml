@@ -28,7 +28,10 @@ services:
       - PORT=8099
       - ADMIN_TOKEN=${ADMIN_TOKEN:?请在 .env 里设置 ADMIN_TOKEN}
       - ADMIN_EMAILS=${ADMIN_EMAILS:-}
-      - DEV_ECHO_CODE=${DEV_ECHO_CODE:-0}
+      - LOGIN_TOKEN_TTL=${LOGIN_TOKEN_TTL:-300}
+      - INVITE_TOKEN_TTL=${INVITE_TOKEN_TTL:-3600}
+      - BOOTSTRAP_TOKEN_TTL=${BOOTSTRAP_TOKEN_TTL:-1800}
+      - RESET_TOKEN_TTL=${RESET_TOKEN_TTL:-1800}
       - DATA_FILE=/data/status-data.json
       - SITE_URL=${PUBLIC_URL:-https://status.example.com}
       - SMTP_HOST=${SMTP_HOST:-}

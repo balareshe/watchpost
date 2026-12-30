@@ -22,6 +22,9 @@ import time
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import auth_core as auth
+import mail_templates as mailtmpl
+
 DATA = os.environ.get("DATA_FILE", "/data/status-data.json")
 TOKEN = (os.environ.get("ADMIN_TOKEN") or "").strip()
 TZ = dt.timezone(dt.timedelta(hours=8))
@@ -29,6 +32,7 @@ LOCK = threading.Lock()
 # 会话文件用独立的可重入锁：读-改-写必须整体串行，否则并发登录会互相覆盖
 # （与业务数据分开加锁，避免持 LOCK 时再取会话锁造成死锁）
 SESS_LOCK = threading.RLock()
+AUTH_LOCK = threading.RLock()
 
 # ---- 登录 / 邮件 ----
 ADMIN_EMAILS = {e.strip().lower() for e in (os.environ.get("ADMIN_EMAILS") or "").split(",") if e.strip()}
@@ -38,21 +42,40 @@ SMTP_USER = (os.environ.get("SMTP_USER") or "").strip()
 SMTP_PASS = os.environ.get("SMTP_PASS") or ""
 SMTP_FROM = (os.environ.get("SMTP_FROM") or SMTP_USER).strip()
 SMTP_SECURE = (os.environ.get("SMTP_SECURE") or "1") != "0"
-DEV_ECHO = (os.environ.get("DEV_ECHO_CODE") or "") == "1"
 SESSION_TTL = 7 * 86400
-CODE_TTL = 600
-CODE_RESEND = 60
-CODE_MAX_PER_HOUR = 5
 SESSIONS_FILE = os.path.join(os.path.dirname(DATA), "sessions.json")
-SITE_URL = (os.environ.get("SITE_URL") or "https://status.example.com").rstrip("/")
+SITE_URL = (os.environ.get("SITE_URL") or os.environ.get("PUBLIC_URL") or "https://status.example.com").rstrip("/")
+
+
+def _env_int(name, default):
+    try:
+        return max(1, int(os.environ.get(name) or default))
+    except (TypeError, ValueError):
+        return default
+
+
+# 5 位一次性令牌的有效期（秒）：登录令牌很短，绑定类令牌给足操作时间
+LOGIN_TOKEN_TTL = _env_int("LOGIN_TOKEN_TTL", 300)
+INVITE_TOKEN_TTL = _env_int("INVITE_TOKEN_TTL", 3600)
+BOOTSTRAP_TOKEN_TTL = _env_int("BOOTSTRAP_TOKEN_TTL", 1800)
+RESET_TOKEN_TTL = _env_int("RESET_TOKEN_TTL", 1800)
+EMAIL_CODE_TTL = 600
+EMAIL_CODE_RESEND = 60
+EMAIL_CODE_MAX_PER_HOUR = 5
+EMAIL_REMINDER_SEC = 3600
+LOGIN_FAIL_LIMIT = 5
+LOGIN_FAIL_WINDOW = 900
+MAX_EMAIL_CHANGES_PER_HOUR = 5
+AUTH_SCHEMA = 2
 try:
     APP_VERSION = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION"), encoding="utf-8").read().strip()
 except OSError:
     APP_VERSION = "dev"
-CODES = {}      # email -> {"hash", "exp", "tries", "sent"}
-IP_CODES = {}   # ip -> [timestamps]
-IP_LIMIT_PER_HOUR = 10
-CODE_SENT = {}  # email -> list of timestamps
+# 仅存内存的短时凭据：邮箱验证码 / 密码重置码 / 登录失败限流
+EMAIL_CODES = {}          # purpose:subject -> {"hash","salt","exp","tries","sentAt","email"}
+EMAIL_SENT = {}           # (purpose,subject) -> [timestamps]
+LOGIN_FAILS = {}          # key -> [timestamps]
+LOGIN_LOCK = threading.Lock()
 
 STATUSES = ("investigating", "identified", "in_progress", "monitoring", "resolved")
 ROLES = ("admin", "maintainer", "viewer")
@@ -88,6 +111,8 @@ def load():
             data[key] = []
     if not isinstance(data.get("settings"), dict):
         data["settings"] = {}
+    if not isinstance(data.get("authTokens"), list):
+        data["authTokens"] = []
     return data
 
 
@@ -128,7 +153,7 @@ DEFAULT_SETTINGS = {
         "smtpFrom": "",
         "smtpSecure": True,
         "subject": "[{site}] {title}",
-        "body": "{time}\\n{site} 检测到异常：{title}\\n\\n受影响组件：{components}\\n严重程度：{severity}\\n\\n{summary}\\n\\n查看详情：{url}",
+        "body": "{time}\n{site} 检测到异常：{title}\n\n受影响组件：{components}\n严重程度：{severity}\n\n{summary}\n\n查看详情：{url}",
     },
 }
 
@@ -156,7 +181,8 @@ def save_settings(patch):
         for key, value in patch.items():
             if key in ("notify", "templates") and isinstance(value, dict):
                 incoming = dict(value)
-                if key == "notify" and incoming.get("smtpPass") == MASKED:
+                # SMTP 密码只写不读：后台读到的是掩码，留空表示沿用已保存的密码
+                if key == "notify" and incoming.get("smtpPass") in ("", MASKED, None):
                     incoming.pop("smtpPass", None)
                 current.setdefault(key, {}).update(incoming)
             elif key in DEFAULT_SETTINGS:
@@ -264,14 +290,25 @@ def build_node(body):
 
 
 def build_user(body):
+    username, err = auth.validate_username(body.get("username"))
+    if err:
+        raise ValueError(err)
     return {
         "id": new_id("u"),
-        "email": (text(body.get("email"), 120) or "").lower(),
+        "username": username,
+        "email": "",
+        "emailVerified": False,
+        "emailVerifiedAt": None,
+        "pendingEmail": "",
+        "passwordHash": None,
+        "passwordUpdatedAt": None,
+        "state": "pending_bind",
         "name": text(body.get("name"), 40),
         "role": body.get("role") if body.get("role") in ROLES else "viewer",
         "enabled": body.get("enabled", True) is not False,
         "createdAt": now_iso(),
         "lastLoginAt": None,
+        "lastEmailReminderAt": None,
     }
 
 
@@ -306,14 +343,9 @@ def apply_update(name, item, body):
             item["pinned"] = bool(body["pinned"])
         item["updatedAt"] = now_iso()
     elif name == "users":
-        if "email" in body:
-            item["email"] = text(body["email"], 120).lower()
+        # 账号的敏感字段（密码哈希/邮箱验证状态）只能走专门的接口，见 update_user_admin
         if "name" in body:
             item["name"] = text(body["name"], 40)
-        if "role" in body:
-            item["role"] = body["role"] if body["role"] in ROLES else "viewer"
-        if "enabled" in body:
-            item["enabled"] = bool(body["enabled"])
     elif name == "nodes":
         if "name" in body:
             item["name"] = text(body["name"], 60)
@@ -343,7 +375,7 @@ def apply_update(name, item, body):
     return item
 
 
-# ---------------- 登录与邮件 ----------------
+# ---------------- 登录 / 会话 / 账号（v2：令牌 + 密码 + 邮箱验证） ----------------
 
 def load_sessions():
     try:
@@ -366,8 +398,160 @@ def save_sessions(data):
     os.replace(tmp, SESSIONS_FILE)
 
 
+def find_user(data, username):
+    username = auth.normalize_username(username)
+    for user in data.get("users", []):
+        if (user.get("username") or "").lower() == username:
+            return user
+    return None
+
+
+def find_user_by_id(data, user_id):
+    for user in data.get("users", []):
+        if user.get("id") == user_id:
+            return user
+    return None
+
+
+def find_user_by_email(data, email):
+    email = (email or "").lower()
+    if not email:
+        return None
+    for user in data.get("users", []):
+        if user.get("emailVerified") and (user.get("email") or "").lower() == email:
+            return user
+    return None
+
+
+def is_active_user(user):
+    return bool(user and user.get("enabled", True) is not False
+                and user.get("state") == "active" and user.get("passwordHash"))
+
+
+def is_active_admin(user):
+    return bool(is_active_user(user) and user.get("role") == "admin")
+
+
+def bootstrap_required(data):
+    return not any(is_active_admin(u) for u in data.get("users", []))
+
+
+def public_user(user):
+    """给 API / 管理台的用户视图：绝不包含密码哈希、令牌、验证码或 pendingEmail 明细。"""
+    return {
+        "id": user.get("id"),
+        "username": user.get("username") or "",
+        "name": user.get("name") or "",
+        "role": user.get("role") or "viewer",
+        "enabled": user.get("enabled", True) is not False,
+        "state": user.get("state") or "pending_bind",
+        "email": user.get("email") or "",
+        "emailVerified": bool(user.get("emailVerified")),
+        "emailVerifiedAt": user.get("emailVerifiedAt"),
+        "hasPassword": bool(user.get("passwordHash")),
+        "passwordUpdatedAt": user.get("passwordUpdatedAt"),
+        "createdAt": user.get("createdAt"),
+        "lastLoginAt": user.get("lastLoginAt"),
+    }
+
+
+def _email_claimed_by_other(data, email, user_id):
+    email = (email or "").lower()
+    for other in data.get("users", []):
+        if other.get("id") == user_id:
+            continue
+        if ((other.get("email") or "").lower() == email and other.get("emailVerified")) or \
+                (other.get("pendingEmail") or "").lower() == email:
+            return True
+    return False
+
+
+def _legacy_username(email, used):
+    raw = (email or "").split("@")[0].lower()
+    base = "".join(ch for ch in raw if ch in "abcdefghijklmnopqrstuvwxyz0123456789_.-")
+    if not base or not base[0].isalnum():
+        base = "u" + base
+    if len(base) < 3:
+        base = (base + "_user")[:32]
+    base = base[:32]
+    candidate = base
+    n = 2
+    while candidate in used:
+        suffix = "-%d" % n
+        candidate = base[:32 - len(suffix)] + suffix
+        n += 1
+    used.add(candidate)
+    return candidate
+
+
+def migrate_auth_schema():
+    """启动时迁移到 v2 认证数据。旧邮箱验证码账号一律变为「待绑定」，需用绑定令牌激活。
+
+    幂等：只在 authSchema != 2 时执行。旧账号的邮箱保留为提示，但不会被当作已验证邮箱。
+    """
+    global EMAIL_CODES
+    with LOCK:
+        data = load()
+        if data.get("authSchema") == AUTH_SCHEMA:
+            return False
+        used = set()
+        users = data.get("users", [])
+        # 先把已经是新结构的用户名登记进占用集合（理论上没有混合态，防御性处理）
+        for user in users:
+            if isinstance(user, dict) and user.get("username"):
+                used.add(str(user["username"]).lower())
+        for index, user in enumerate(users):
+            if not isinstance(user, dict):
+                continue
+            if "passwordHash" not in user or "state" not in user:
+                email = (user.get("email") or "").strip().lower()
+                username = _legacy_username(email or ("user%d" % (index + 1)), used)
+                user["username"] = username
+                user["passwordHash"] = None
+                user["passwordUpdatedAt"] = None
+                user["state"] = "pending_bind"
+                user["email"] = email
+                user["emailVerified"] = False
+                user["emailVerifiedAt"] = None
+                user["pendingEmail"] = ""
+                user.setdefault("lastEmailReminderAt", None)
+                user.setdefault("role", "viewer")
+                user.setdefault("enabled", True)
+                user["name"] = user.get("name") or ""
+            else:
+                user.setdefault("email", "")
+                user.setdefault("emailVerified", False)
+                user.setdefault("emailVerifiedAt", None)
+                user.setdefault("pendingEmail", "")
+                user.setdefault("lastEmailReminderAt", None)
+        # 兼容旧环境变量：没有用户但配置了 ADMIN_EMAILS 时，只播种「待绑定管理员」，不能直接登录
+        if not users and ADMIN_EMAILS:
+            for email in sorted(ADMIN_EMAILS):
+                seed = build_user({"username": _legacy_username(email, used), "role": "admin"})
+                seed["email"] = email
+                seed["emailVerified"] = False
+                users.append(seed)
+        data["users"] = users
+        data["authSchema"] = AUTH_SCHEMA
+        data["authTokens"] = [t for t in (data.get("authTokens") or []) if isinstance(t, dict)]
+        save(data)
+        return True
+
+
+def create_session(user):
+    sid = secrets.token_urlsafe(32)
+    now = time.time()
+    with SESS_LOCK:
+        sessions = load_sessions()
+        sessions = {k: v for k, v in sessions.items() if v.get("exp", 0) > now and v.get("uid")}
+        sessions[sid] = {"uid": user["id"], "username": user.get("username") or "",
+                         "role": user.get("role") or "viewer", "exp": now + SESSION_TTL, "at": now}
+        save_sessions(sessions)
+    return sid
+
+
 def session_user(sid):
-    """返回 {"email", "role"} 或 None。"""
+    """返回当前有效会话对应的用户快照（每次回查账号状态），否则 None。"""
     if not sid:
         return None
     with SESS_LOCK:
@@ -375,114 +559,23 @@ def session_user(sid):
         item = sessions.get(sid)
         if not item:
             return None
-        if item.get("exp", 0) < time.time():
+        if item.get("exp", 0) < time.time() or not item.get("uid"):
             sessions.pop(sid, None)
             save_sessions(sessions)
             return None
-        email = item.get("email")
-        role = item.get("role") or "admin"
-        return {"email": email, "role": role}
-
-
-def session_email(sid):
-    user = session_user(sid)
-    return user["email"] if user else None
-
-
-def find_user(data, email):
-    email = (email or "").lower()
-    for user in data.get("users", []):
-        if (user.get("email") or "").lower() == email:
-            return user
-    return None
-
-
-def ensure_users():
-    """首次启动时用 ADMIN_EMAILS 播种管理员账号。"""
+        uid = item["uid"]
     with LOCK:
         data = load()
-        if data["users"]:
-            return
-        for email in sorted(ADMIN_EMAILS):
-            data["users"].append(build_user({"email": email, "role": "admin"}))
-        if data["users"]:
-            save(data)
-            print("seeded %d admin user(s) from ADMIN_EMAILS" % len(data["users"]), flush=True)
-
-
-# ---------------- 首次安装引导 ----------------
-SETUP_TOKEN = ""          # 首次启动且尚无任何用户时生成，只打印到日志
-SETUP_TRIES = {}          # ip -> [timestamps]，防止爆破初始化令牌
-SETUP_LIMIT_PER_HOUR = 10
-
-
-def setup_needed():
-    """是否需要首次初始化：没有用户、没配 ADMIN_EMAILS、且从未初始化过。"""
-    if ADMIN_EMAILS:
-        return False
-    with LOCK:
-        data = load()
-    if data.get("users"):
-        return False
-    if (data.get("settings") or {}).get("setupCompletedAt"):
-        return False
-    return True
-
-
-def complete_setup(email, smtp):
-    """创建首个管理员、写入 SMTP、标记安装完成。已初始化则返回 None。"""
-    with LOCK:
-        data = load()
-        if data.get("users"):
-            return None
-        user = build_user({"email": email, "role": "admin"})
-        data.setdefault("users", []).append(user)
-        settings = data.get("settings") or {}
-        settings["setupCompletedAt"] = now_iso()
-        if smtp:
-            settings.setdefault("notify", {}).update(smtp)
-        data["settings"] = settings
-        save(data)
-    return user
-
-
-def clear_setup_token():
-    global SETUP_TOKEN
-    SETUP_TOKEN = ""
-
-
-def init_setup_token():
-    """首次启动且未初始化时，生成一次性初始化令牌并打印到日志。"""
-    global SETUP_TOKEN
-    if not setup_needed():
-        return
-    SETUP_TOKEN = secrets.token_urlsafe(24)
-    print("=" * 64, flush=True)
-    print("首次安装：用浏览器打开 https://<你的域名>/admin/ 完成初始化", flush=True)
-    print("初始化令牌（一次性，容器重启会变）: %s" % SETUP_TOKEN, flush=True)
-    print("=" * 64, flush=True)
-
-
-def allowed_user(email):
-    """登录校验：用户存在且启用（ADMIN_EMAILS 始终放行，防止把自己锁在外面）。"""
-    email = (email or "").lower()
-    if email in ADMIN_EMAILS:
-        return True
-    with LOCK:
-        data = load()
-    user = find_user(data, email)
-    return bool(user and user.get("enabled", True))
-
-
-def create_session(email, role="admin"):
-    sid = secrets.token_urlsafe(32)
-    with SESS_LOCK:
-        sessions = load_sessions()
-        now = time.time()
-        sessions = {k: v for k, v in sessions.items() if v.get("exp", 0) > now}
-        sessions[sid] = {"email": email, "role": role, "exp": now + SESSION_TTL, "at": now}
-        save_sessions(sessions)
-    return sid
+        user = find_user_by_id(data, uid)
+    if not is_active_user(user):
+        return None
+    return {
+        "id": user["id"], "username": user.get("username") or "",
+        "role": user.get("role") or "viewer", "email": user.get("email") or "",
+        "emailVerified": bool(user.get("emailVerified")), "state": user.get("state"),
+        "enabled": user.get("enabled", True) is not False,
+        "passwordUpdatedAt": user.get("passwordUpdatedAt"),
+    }
 
 
 def drop_session(sid):
@@ -493,33 +586,80 @@ def drop_session(sid):
             save_sessions(sessions)
 
 
+def drop_user_sessions(user_id):
+    with SESS_LOCK:
+        sessions = load_sessions()
+        keep = {k: v for k, v in sessions.items() if v.get("uid") != user_id}
+        if len(keep) != len(sessions):
+            save_sessions(keep)
+
+
+def email_service_enabled():
+    """邮箱功能是否开启：SMTP 服务器与账号均已配置（后台通知页优先，其次环境变量）。"""
+    cfg = resolve_smtp()
+    return bool(cfg.get("host") and cfg.get("user"))
+
+
+def email_ready(user, smtp_on=None):
+    """账号是否可以使用后台业务功能。普通成员在邮箱开启时必须已验证邮箱；管理员豁免。"""
+    if not user or user.get("enabled", True) is False or user.get("state") != "active":
+        return False
+    if smtp_on is None:
+        smtp_on = email_service_enabled()
+    if not smtp_on:
+        return True
+    if user.get("role") == "admin":
+        return True
+    return bool(user.get("emailVerified") and user.get("email"))
+
+
+def me_payload(user, smtp_on, reminder_due=False):
+    return {
+        "id": user["id"],
+        "username": user.get("username") or "",
+        "name": user.get("name") or "",
+        "role": user.get("role") or "viewer",
+        "email": user.get("email") or "",
+        "emailVerified": bool(user.get("emailVerified")),
+        "emailServiceEnabled": bool(smtp_on),
+        "emailVerificationRequired": bool(smtp_on and user.get("role") != "admin" and not user.get("emailVerified")),
+        "emailReminderDue": bool(reminder_due),
+    }
+
 def resolve_smtp():
     """后台「通知」页配置优先，未配置时回落到环境变量。"""
     cfg = (get_settings().get("notify") or {})
-    host = (cfg.get("smtpHost") or SMTP_HOST or "").strip()
-    user = (cfg.get("smtpUser") or SMTP_USER or "").strip()
+    saved_host = (cfg.get("smtpHost") or "").strip()
+    saved_user = (cfg.get("smtpUser") or "").strip()
+    host = saved_host or SMTP_HOST
+    user = saved_user or SMTP_USER
     password = cfg.get("smtpPass") or SMTP_PASS or ""
     sender = (cfg.get("smtpFrom") or SMTP_FROM or user or "").strip()
+    # 默认设置里的 smtpPort=465 不能盖掉环境变量：只有后台确实保存了 SMTP 主机/账号时才用后台的端口与加密方式
+    use_saved = bool(saved_host or saved_user)
     try:
-        port = int(cfg.get("smtpPort") or SMTP_PORT)
+        port = int((cfg.get("smtpPort") if use_saved else SMTP_PORT) or SMTP_PORT)
     except (TypeError, ValueError):
         port = SMTP_PORT
-    secure = cfg.get("smtpSecure")
+    secure = cfg.get("smtpSecure") if use_saved else SMTP_SECURE
     if secure is None:
         secure = SMTP_SECURE
     return {"host": host, "port": port, "user": user, "password": password,
             "sender": sender, "secure": bool(secure)}
 
 
-def smtp_send(to_addr, subject, body, cfg=None):
+def smtp_send(to_addr, subject, body, cfg=None, html_body=None):
+    """发送邮件：纯文本 + 可选 HTML 替代版本（multipart/alternative，兼容老客户端）。"""
     cfg = cfg or resolve_smtp()
     if not cfg["host"] or not cfg["user"]:
         raise RuntimeError("邮件服务未配置")
     msg = EmailMessage()
     msg["From"] = cfg["sender"] or cfg["user"]
     msg["To"] = to_addr
-    msg["Subject"] = subject
-    msg.set_content(body)
+    msg["Subject"] = " ".join(str(subject).splitlines())
+    msg.set_content(body or "")
+    if html_body:
+        msg.add_alternative(html_body, subtype="html")
     if cfg["secure"]:
         server = smtplib.SMTP_SSL(cfg["host"], cfg["port"], timeout=15)
     else:
@@ -542,46 +682,69 @@ def render_template(tpl, ctx):
     return out
 
 
-def notify_incident(incident, kind="new"):
-    """给所有启用用户发邮件；返回 (sent, failed, skipped)。"""
-    settings = get_settings()
-    notify = settings.get("notify") or {}
-    cfg = resolve_smtp()
-    with LOCK:
-        data = load()
-    emails = [u.get("email") for u in data.get("users", [])
-              if u.get("email") and u.get("enabled", True)]
-    if not notify.get("enabled"):
-        print("notify skipped: disabled, %d recipient(s)" % len(emails), flush=True)
-        return 0, 0, len(emails)
-    if not cfg["host"] or not cfg["user"]:
-        print("notify skipped: smtp not configured, %d recipient(s)" % len(emails), flush=True)
-        return 0, 0, len(emails)
+STATUS_LABEL = {"investigating": "排查中", "identified": "已定位", "in_progress": "修复中",
+                "monitoring": "监控中", "resolved": "已恢复"}
+SEVERITY_LABEL = {"critical": "不可用", "major": "严重", "minor": "部分异常",
+                  "info": "提示", "maintenance": "维护"}
 
-    site = settings.get("siteName") or "站点状态"
+
+def render_incident_mail(site, incident, kind, subject_tpl, body_tpl):
+    """把事件 + 后台可编辑的主题/正文模板渲染成 (subject, plain_text, html)。"""
+    severity_key = norm_severity(incident.get("severity"))
     ctx = {
         "site": site,
         "title": incident.get("title") or "",
         "components": "、".join(incident.get("affected") or []) or "—",
-        "severity": {"critical": "不可用", "major": "严重", "minor": "部分异常",
-                     "info": "提示", "maintenance": "维护"}.get(norm_severity(incident.get("severity")), "部分异常"),
+        "severity": SEVERITY_LABEL.get(severity_key, "部分异常"),
         "summary": incident.get("summary") or "",
         "status": incident.get("status") or "",
         "time": dt.datetime.now(TZ).strftime("%Y-%m-%d %H:%M"),
         "url": SITE_URL + "/incident.html?id=" + str(incident.get("id") or ""),
     }
-    subject_tpl = notify.get("subject") or DEFAULT_SETTINGS["notify"]["subject"]
-    body_tpl = notify.get("body") or DEFAULT_SETTINGS["notify"]["body"]
-    if kind == "resolved":
+    resolved = kind == "resolved"
+    if resolved:
         subject_tpl = "[已恢复] " + subject_tpl
         ctx["title"] = "%s（已恢复）" % ctx["title"]
     subject = render_template(subject_tpl, ctx)
-    body = render_template(body_tpl, ctx)
+    message_text = render_template(body_tpl, ctx)
+    html_body, plain = mailtmpl.incident_email(
+        site, ctx["title"], message_text, components=ctx["components"],
+        severity_label=ctx["severity"], severity_key=severity_key,
+        status_label=STATUS_LABEL.get(ctx["status"], ctx["status"]),
+        time_text=ctx["time"], url=ctx["url"], resolved=resolved,
+    )
+    return subject, plain, html_body
+
+
+def notify_incident(incident, kind="new"):
+    """给所有启用、已激活且已验证邮箱的用户发 HTML 邮件；返回 (sent, failed, skipped)。"""
+    settings = get_settings()
+    notify = settings.get("notify") or {}
+    cfg = resolve_smtp()
+    with LOCK:
+        data = load()
+    recipients = [u.get("email") for u in data.get("users", [])
+                  if is_active_user(u) and u.get("emailVerified") and u.get("email")]
+    if not notify.get("enabled"):
+        print("notify skipped: disabled, %d recipient(s)" % len(recipients), flush=True)
+        return 0, 0, len(recipients)
+    if not cfg["host"] or not cfg["user"]:
+        print("notify skipped: smtp not configured, %d recipient(s)" % len(recipients), flush=True)
+        return 0, 0, len(recipients)
+
+    site = settings.get("siteName") or "站点状态"
+    subject_tpl = notify.get("subject") or DEFAULT_SETTINGS["notify"]["subject"]
+    body_tpl = notify.get("body") or DEFAULT_SETTINGS["notify"]["body"]
+    try:
+        subject, plain, html_body = render_incident_mail(site, incident, kind, subject_tpl, body_tpl)
+    except Exception as exc:
+        print("notify render failed: %r" % (exc,), flush=True)
+        return 0, 0, 0
 
     sent = failed = 0
-    for email in emails:
+    for email in recipients:
         try:
-            smtp_send(email, subject, body, cfg)
+            smtp_send(email, subject, plain, cfg, html_body)
             sent += 1
         except Exception as exc:
             failed += 1
@@ -589,55 +752,162 @@ def notify_incident(incident, kind="new"):
     return sent, failed, 0
 
 
-def issue_code(email):
-    """生成并发送验证码；返回 (ok, message, code_or_None)。"""
+# ---------------- 邮箱验证码（绑定邮箱 / 重置密码） ----------------
+
+def _email_send_codes():
+    return EMAIL_CODES
+
+
+def issue_email_code(purpose, subject_id, to_addr, site_name):
+    """生成 6 位邮箱验证码并用美化模板发送。返回 (ok, message)。
+
+    purpose: verify_email | reset_password；subject_id 是限流/存储键（用户 id 或用户名）。
+    验证码只存 HMAC 摘要；日志不打印明文验证码。
+    """
     now = time.time()
-    sent = [t for t in CODE_SENT.get(email, []) if t > now - 3600]
-    CODE_SENT[email] = sent
-    if sent and now - sent[-1] < CODE_RESEND:
-        return False, "请求过于频繁，请 %d 秒后再试" % int(CODE_RESEND - (now - sent[-1])), None
-    if len(sent) >= CODE_MAX_PER_HOUR:
-        return False, "本小时发送次数过多，请稍后再试", None
-
-    code = "%06d" % secrets.randbelow(1000000)
-    print("[login] %s 验证码 %s（10 分钟内有效）" % (email, code), flush=True)
-    CODES[email] = {"hash": hashlib.sha256(code.encode()).hexdigest(), "exp": now + CODE_TTL, "tries": 0}
-    sent.append(now)
-
-    cfg = resolve_smtp()
-    if cfg["host"] and cfg["user"]:
-        try:
-            smtp_send(
-                email,
-                "站点后台登录验证码",
-                "你的登录验证码是：%s\n\n%d 分钟内有效，如非本人操作请忽略。" % (code, CODE_TTL // 60),
-            )
-        except Exception as exc:
-            return False, "邮件发送失败：%s" % exc, None
-    elif DEV_ECHO:
-        pass  # 开发模式：把验证码放在响应里
+    key = purpose + ":" + str(subject_id)
+    with AUTH_LOCK:
+        sent = [t for t in EMAIL_SENT.get(key, []) if t > now - 3600]
+        EMAIL_SENT[key] = sent
+        existing = EMAIL_CODES.get(key)
+        if existing and now - existing.get("sentAt", 0) < EMAIL_CODE_RESEND:
+            wait = int(EMAIL_CODE_RESEND - (now - existing["sentAt"])) + 1
+            return False, "请求过于频繁，请 %d 秒后再试" % wait
+        if len(sent) >= EMAIL_CODE_MAX_PER_HOUR:
+            return False, "本小时发送次数过多，请稍后再试"
+        code = "%06d" % secrets.randbelow(1000000)
+        salt = secrets.token_hex(8)
+        EMAIL_CODES[key] = {
+            "hash": auth.email_code_digest(TOKEN, purpose, subject_id, salt, code),
+            "salt": salt, "exp": now + EMAIL_CODE_TTL, "tries": 0, "sentAt": now, "to": to_addr,
+        }
+        sent.append(now)
+    minutes = EMAIL_CODE_TTL // 60
+    site = site_name or "站点状态"
+    if purpose == "verify_email":
+        html_body, plain = mailtmpl.verify_email_message(site, code, minutes)
+        mail_subject = "[%s] 验证你的邮箱 · 验证码 %s" % (site, code)
     else:
-        return False, "服务器未配置邮件服务，暂时无法发送验证码", None
+        html_body, plain = mailtmpl.password_reset_message(site, code, minutes)
+        mail_subject = "[%s] 重置后台密码 · 验证码 %s" % (site, code)
+    try:
+        smtp_send(to_addr, mail_subject, plain, None, html_body)
+    except Exception as exc:
+        print("[mail] %s send failed to %s: %r" % (purpose, to_addr, exc), flush=True)
+        with AUTH_LOCK:
+            item = EMAIL_CODES.get(key)
+            if item and item.get("hash") == auth.email_code_digest(TOKEN, purpose, subject_id, salt, code):
+                EMAIL_CODES.pop(key, None)
+        return False, "邮件发送失败，请检查邮件服务配置后重试"
+    print("[mail] %s sent to %s" % (purpose, to_addr), flush=True)
+    return True, "验证码已发送"
 
-    return True, "验证码已发送", (code if DEV_ECHO and not (SMTP_HOST and SMTP_USER) else None)
+
+def check_email_code(purpose, subject_id, code):
+    key = purpose + ":" + str(subject_id)
+    code = str(code or "").strip()
+    with AUTH_LOCK:
+        item = EMAIL_CODES.get(key)
+        if not item:
+            return False, "请先获取验证码"
+        if item["exp"] < time.time():
+            EMAIL_CODES.pop(key, None)
+            return False, "验证码已过期，请重新获取"
+        if item["tries"] >= 5:
+            EMAIL_CODES.pop(key, None)
+            return False, "尝试次数过多，请重新获取验证码"
+        item["tries"] += 1
+        expected = auth.email_code_digest(TOKEN, purpose, subject_id, item["salt"], code)
+        if len(code) != 6 or not hmac.compare_digest(expected, item["hash"]):
+            if item["tries"] >= 5:
+                EMAIL_CODES.pop(key, None)
+                return False, "验证码不正确，已连续错误 5 次，请重新获取"
+            return False, "验证码不正确"
+        EMAIL_CODES.pop(key, None)
+        return True, ""
 
 
-def check_code(email, code):
-    item = CODES.get(email)
-    if not item:
-        return False, "请先获取验证码"
-    if item["exp"] < time.time():
-        CODES.pop(email, None)
-        return False, "验证码已过期，请重新获取"
-    if item["tries"] >= 5:
-        CODES.pop(email, None)
-        return False, "尝试次数过多，请重新获取"
-    item["tries"] += 1
-    if hashlib.sha256(str(code).encode()).hexdigest() != item["hash"]:
-        print("[login] %s 验证码错误（第 %d 次）" % (email, item["tries"]), flush=True)
-        return False, "验证码不正确"
-    CODES.pop(email, None)
-    return True, ""
+# ---------------- 登录失败限流（内存） ----------------
+
+def login_blocked(username, ip):
+    now = time.time()
+    with AUTH_LOCK:
+        for key in ("user:" + username, "ip:" + ip):
+            stamps = [t for t in LOGIN_FAILS.get(key, []) if t > now - LOGIN_FAIL_WINDOW]
+            LOGIN_FAILS[key] = stamps
+            limit = LOGIN_FAIL_LIMIT if key.startswith("user:") else LOGIN_FAIL_LIMIT * 4
+            if len(stamps) >= limit:
+                retry = int(max(stamps[-1] + LOGIN_FAIL_WINDOW - now, 1) // 60) + 1
+                return True, retry
+    return False, 0
+
+
+def record_login_failure(username, ip):
+    now = time.time()
+    with AUTH_LOCK:
+        for key in ("user:" + username, "ip:" + ip):
+            stamps = [t for t in LOGIN_FAILS.get(key, []) if t > now - LOGIN_FAIL_WINDOW]
+            stamps.append(now)
+            LOGIN_FAILS[key] = stamps
+
+
+def clear_login_failures(username, ip):
+    with AUTH_LOCK:
+        LOGIN_FAILS.pop("user:" + username, None)
+        LOGIN_FAILS.pop("ip:" + ip, None)
+
+
+def _rate_allow(key, limit, window_sec):
+    """滑动窗口限流：允许则记录一次并返回 True。"""
+    now = time.time()
+    with AUTH_LOCK:
+        stamps = [t for t in LOGIN_FAILS.get(key, []) if t > now - window_sec]
+        if len(stamps) >= limit:
+            LOGIN_FAILS[key] = stamps
+            return False
+        stamps.append(now)
+        LOGIN_FAILS[key] = stamps
+        return True
+
+
+def token_ttl_for(purpose):
+    return {"login": LOGIN_TOKEN_TTL, "invite": INVITE_TOKEN_TTL,
+            "bootstrap": BOOTSTRAP_TOKEN_TTL, "reset": RESET_TOKEN_TTL}.get(purpose, LOGIN_TOKEN_TTL)
+
+
+def iso_from_epoch(value):
+    return dt.datetime.fromtimestamp(int(value), TZ).isoformat(timespec="seconds")
+
+
+def issue_auth_token(data, purpose, user=None):
+    """在已加锁的 data 上签发一次性令牌（会回收该用途的旧令牌），返回 (记录, 明文码)。"""
+    if purpose not in auth.TOKEN_PURPOSES:
+        raise ValueError("unknown token purpose")
+    if purpose != "bootstrap" and not user:
+        raise ValueError("user required")
+    now = time.time()
+    uid = user.get("id") if user else ""
+    tokens = auth.active_tokens(data.get("authTokens") or [], now)
+    # 同一用户同一用途只保留最新一枚；旧的立即失效
+    tokens = [t for t in tokens if not (t.get("purpose") == purpose and t.get("userId", "") == uid)]
+    # 绑定类令牌（只凭码定位账号）保证明文不重复
+    if purpose in auth.BIND_PURPOSES:
+        used_tags = {t.get("tag") for t in tokens if t.get("purpose") in auth.BIND_PURPOSES and t.get("tag")}
+        for _ in range(200):
+            record, code = auth.make_token(TOKEN, purpose, uid, token_ttl_for(purpose), now)
+            if record["tag"] not in used_tags:
+                break
+        else:
+            raise RuntimeError("无法生成不冲突的令牌，请稍后重试")
+    else:
+        record, code = auth.make_token(TOKEN, purpose, uid, token_ttl_for(purpose), now)
+    tokens.append(record)
+    data["authTokens"] = tokens
+    return record, code
+
+
+def consume_token_record(tokens, record_id):
+    return [t for t in tokens if t.get("id") != record_id]
 
 
 def cookie_sid(handler):
@@ -666,17 +936,20 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def _service_ok(self):
-        return bool(TOKEN) and self.headers.get("Authorization", "") == "Bearer " + TOKEN
+        header = self.headers.get("Authorization", "") or ""
+        return bool(TOKEN) and hmac.compare_digest(header, "Bearer " + TOKEN)
 
     def _user(self):
         return session_user(cookie_sid(self))
 
     def _authorized(self, level="read"):
-        """level: read（已登录即可） / write（管理员或维护人员） / admin（仅管理员）。"""
+        """level: read（已登录且邮箱合规） / write（管理员或维护人员） / admin（仅管理员）。"""
         if self._service_ok():
             return True
         user = self._user()
         if not user:
+            return False
+        if not email_ready(user):
             return False
         role = user.get("role") or "viewer"
         if level == "admin":
@@ -686,7 +959,10 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _deny(self, level="read"):
-        if self._user():
+        user = self._user()
+        if user:
+            if not email_ready(user):
+                return self._send(403, {"error": "请先绑定并验证邮箱后再使用后台", "code": "EMAIL_REQUIRED"})
             return self._send(403, {"error": "权限不足"})
         return self._send(401, {"error": "unauthorized"})
 
@@ -732,35 +1008,30 @@ class Handler(BaseHTTPRequestHandler):
             return forwarded.split(",")[0].strip()
         return self.client_address[0] if self.client_address else "?"
 
-    def _ip_allowed(self):
-        ip = self._client_ip()
-        now = time.time()
-        stamps = [t for t in IP_CODES.get(ip, []) if t > now - 3600]
-        if len(stamps) >= IP_LIMIT_PER_HOUR:
-            IP_CODES[ip] = stamps
-            return False
-        stamps.append(now)
-        IP_CODES[ip] = stamps
-        return True
-
-    def _setup_allowed(self):
-        ip = self._client_ip()
-        now = time.time()
-        stamps = [t for t in SETUP_TRIES.get(ip, []) if t > now - 3600]
-        if len(stamps) >= SETUP_LIMIT_PER_HOUR:
-            SETUP_TRIES[ip] = stamps
-            return False
-        stamps.append(now)
-        SETUP_TRIES[ip] = stamps
-        return True
-
     def _parts(self):
         return [p for p in self.path.split("?", 1)[0].split("/") if p]
 
+    def _status_payload(self, data):
+        needed = bootstrap_required(data)
+        return {
+            "initialized": not needed,
+            "bootstrapRequired": needed,
+            "needed": needed,  # 兼容官方旧字段名
+            "emailServiceEnabled": email_service_enabled(),
+            "passwordMin": auth.PASSWORD_MIN,
+            "passwordMax": auth.PASSWORD_MAX,
+            "tokenDigits": auth.TOKEN_DIGITS,
+            "loginTokenTtlSec": LOGIN_TOKEN_TTL,
+        }
+
+    # ---------------- GET ----------------
+
     def do_GET(self):
         parts = self._parts()
-        if parts == ["api", "setup"]:
-            return self._send(200, {"needed": setup_needed()})
+        if parts in (["api", "setup"], ["api", "auth", "status"]):
+            with LOCK:
+                data = load()
+            return self._send(200, self._status_payload(data))
         if parts == ["api", "settings"]:
             settings = get_settings()
             return self._send(200, {k: settings.get(k) for k in PUBLIC_SETTING_KEYS})
@@ -773,29 +1044,52 @@ class Handler(BaseHTTPRequestHandler):
                 notify["smtpPass"] = MASKED
             return self._send(200, settings)
         if parts == ["api", "auth", "me"]:
-            user = self._user()
-            if user:
-                return self._send(200, user)
-            return self._send(401, {"error": "unauthorized"})
+            current = self._user()
+            if not current:
+                return self._send(401, {"error": "unauthorized"})
+            smtp_on = email_service_enabled()
+            reminder_due = False
+            with LOCK:
+                data = load()
+                user = find_user_by_id(data, current["id"])
+                if not is_active_user(user):
+                    return self._send(401, {"error": "unauthorized"})
+                if smtp_on and user.get("role") == "admin" and not user.get("emailVerified"):
+                    now = time.time()
+                    last = float(user.get("lastEmailReminderAt") or 0)
+                    if now - last >= EMAIL_REMINDER_SEC:
+                        user["lastEmailReminderAt"] = now
+                        save(data)
+                        reminder_due = True
+                payload = me_payload(user, smtp_on, reminder_due)
+            return self._send(200, payload)
         if parts == ["api", "health"]:
             return self._send(200, {"ok": True, "version": APP_VERSION})
         if len(parts) == 2 and parts[0] == "api" and parts[1] in COLLECTIONS:
-            if parts[1] == "users" and not self._authorized("admin"):
-                return self._deny("admin")
+            if parts[1] == "users":
+                if not self._authorized("admin"):
+                    return self._deny("admin")
+                with LOCK:
+                    data = load()
+                return self._send(200, {"users": [public_user(u) for u in data["users"]]})
             with LOCK:
                 data = load()
             items = data[parts[1]]
-            # 节点地址不对匿名暴露：只有登录用户或服务令牌能拿到 url
+            # 节点地址不对匿名暴露：只有已登录/服务令牌能拿到 url
             if parts[1] == "nodes" and not self._authorized("read"):
                 items = [{k: v for k, v in node.items() if k != "url"} for node in items]
             return self._send(200, {parts[1]: items})
         self._send(404, {"error": "not found"})
 
+    # ---------------- POST ----------------
+
     def do_POST(self):
         parts = self._parts()
-        # 先读掉请求体：否则鉴权失败返回 401/403 时，body 会留在 socket 里污染下一个请求
+        # 先读掉请求体：否则鉴权失败返回 401/403 时，body 会留在 socket 里污染下一个连接请求
         raw_body = self._read_body()
+        ip = self._client_ip()
 
+        # ---- 后台管理设置 ----
         if parts == ["api", "settings"]:
             if not self._authorized("admin"):
                 return self._deny("admin")
@@ -803,28 +1097,50 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "invalid json"})
             updated = save_settings(raw_body)
             public = {k: updated.get(k) for k in PUBLIC_SETTING_KEYS}
-            full = dict(updated)
+            full = json.loads(json.dumps(updated))
+            notify = full.get("notify") or {}
+            if notify.get("smtpPass"):
+                notify["smtpPass"] = MASKED
             return self._send(200, {"settings": full, "public": public})
 
         if parts == ["api", "settings", "test"]:
             if not self._authorized("admin"):
                 return self._deny("admin")
             body = raw_body or {}
-            target = str(body.get("email") or "").strip()
-            if not target:
-                return self._send(400, {"error": "请填写收件邮箱"})
+            target, err = auth.validate_email(body.get("email"))
+            if err:
+                return self._send(400, {"error": "请填写正确的收件邮箱"})
             cfg = resolve_smtp()
+            settings = get_settings()
+            site = settings.get("siteName") or "站点状态"
+            stamp = dt.datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
+            html_body, plain = mailtmpl.test_email(site, stamp, SITE_URL + "/admin/")
             try:
-                smtp_send(
-                    target,
-                    "【测试】站点通知配置",
-                    "这是一封测试邮件。\n\n如果你的收件箱收到了它，说明 SMTP 配置可用。\n发送时间：%s"
-                    % dt.datetime.now(TZ).strftime("%Y-%m-%d %H:%M"),
-                    cfg,
-                )
+                smtp_send(target, "【测试】%s 邮件通道测试" % site, plain, cfg, html_body)
             except Exception as exc:
+                print("[mail] test send failed: %r" % (exc,), flush=True)
                 return self._send(400, {"error": "发送失败：%s" % exc})
-            return self._send(200, {"ok": True, "message": "测试邮件已发送"})
+            return self._send(200, {"ok": True, "message": "测试邮件已发送，请查收"})
+
+        if parts == ["api", "settings", "email-preview"]:
+            if not self._authorized("admin"):
+                return self._deny("admin")
+            body = raw_body or {}
+            settings = get_settings()
+            saved = settings.get("notify") or {}
+            subject_tpl = str(body.get("subject") or saved.get("subject") or DEFAULT_SETTINGS["notify"]["subject"])
+            body_tpl = str(body.get("body") or saved.get("body") or DEFAULT_SETTINGS["notify"]["body"])
+            sample = {
+                "id": "preview", "title": "主站 无法访问", "severity": "critical", "status": "investigating",
+                "affected": ["主站", "应用"],
+                "summary": "自动监控发现主站连续探测失败，已开始排查。",
+            }
+            try:
+                subject, _plain, html_body = render_incident_mail(settings.get("siteName") or "站点状态",
+                                                                   sample, "new", subject_tpl, body_tpl)
+            except Exception as exc:
+                return self._send(400, {"error": "预览生成失败：%s" % exc})
+            return self._send(200, {"subject": subject, "html": html_body})
 
         if parts == ["api", "notify"]:
             if not self._service_ok():
@@ -834,80 +1150,330 @@ class Handler(BaseHTTPRequestHandler):
             sent, failed, skipped = notify_incident(incident, body.get("kind") or "new")
             return self._send(200, {"sent": sent, "failed": failed, "skipped": skipped})
 
-        # ---- 首次安装：创建首个管理员并写入 SMTP ----
-        if parts == ["api", "setup"]:
-            if not setup_needed():
-                return self._send(400, {"error": "already initialized"})
-            if not self._setup_allowed():
-                return self._send(429, {"error": "请求过于频繁，请稍后再试"})
-            body = raw_body or {}
-            token = str(body.get("token") or "").strip()
-            if not SETUP_TOKEN or not hmac.compare_digest(token, SETUP_TOKEN):
-                return self._send(403, {"error": "初始化令牌不正确"})
-            email = str(body.get("email") or "").strip().lower()
-            if not email or "@" not in email:
-                return self._send(400, {"error": "请填写有效的管理员邮箱"})
-            mail = body.get("smtp") or {}
-            smtp = {}
-            if isinstance(mail, dict) and (mail.get("smtpHost") or "").strip():
-                try:
-                    smtp = {
-                        "enabled": True,
-                        "smtpHost": str(mail.get("smtpHost")).strip(),
-                        "smtpPort": int(mail.get("smtpPort") or 465),
-                        "smtpUser": str(mail.get("smtpUser") or "").strip(),
-                        "smtpPass": str(mail.get("smtpPass") or ""),
-                        "smtpFrom": str(mail.get("smtpFrom") or "").strip(),
-                        "smtpSecure": mail.get("smtpSecure") is not False,
-                    }
-                except (TypeError, ValueError):
-                    return self._send(400, {"error": "SMTP 端口格式不正确"})
-            user = complete_setup(email, smtp)
-            if user is None:
-                return self._send(400, {"error": "already initialized"})
-            clear_setup_token()
-            print("[setup] 初始化完成，管理员 %s" % email, flush=True)
-            return self._send(201, {"ok": True, "email": email, "hasSmtp": bool(smtp)})
+        # ---- 已下线的旧登录方式 ----
+        if parts in (["api", "setup"], ["api", "auth", "request-code"], ["api", "auth", "verify"]):
+            return self._send(410, {"error": "旧版邮箱验证码登录已下线，请使用「令牌 + 密码」登录"})
 
-        if parts == ["api", "auth", "request-code"]:
+        # ---- 首次初始化：首个管理员用绑定令牌设置用户名与密码 ----
+        if parts == ["api", "auth", "bootstrap"]:
             body = raw_body or {}
-            email = str(body.get("email") or "").strip().lower()
-            if not email or "@" not in email:
-                return self._send(400, {"error": "邮箱格式不正确"})
-            if not self._ip_allowed():
-                return self._send(429, {"sent": False, "message": "请求过于频繁，请稍后再试"})
-            if not allowed_user(email):
-                return self._send(200, {"sent": True, "message": "如果该邮箱有权限，验证码已发送"})
-            ok, msg, dev = issue_code(email)
-            payload = {"sent": ok, "message": msg}
-            if dev:
-                payload["devCode"] = dev
-            return self._send(200 if ok else 429, payload)
-
-        if parts == ["api", "auth", "verify"]:
-            body = raw_body or {}
-            email = str(body.get("email") or "").strip().lower()
-            code = str(body.get("code") or "").strip()
-            if not allowed_user(email):
-                return self._send(401, {"error": "验证码不正确或该邮箱无权限"})
-            ok, msg = check_code(email, code)
-            if not ok:
-                return self._send(401, {"error": msg})
-            role = "admin"
+            blocked, retry = login_blocked("__bootstrap__", ip)
+            if blocked:
+                return self._send(429, {"error": "尝试次数过多，请 %d 分钟后再试" % retry})
+            code = auth.normalize_token_code(body.get("token"))
+            if not code:
+                return self._send(400, {"error": "请输入 5 位数字绑定令牌"})
+            username, err = auth.validate_username(body.get("username"))
+            if err:
+                return self._send(400, {"error": err})
+            password, err = auth.validate_password(body.get("password"))
+            if err:
+                return self._send(400, {"error": err})
             with LOCK:
                 data = load()
-                user = find_user(data, email)
-                if user:
-                    role = user.get("role") or "viewer"
+                if not bootstrap_required(data):
+                    return self._send(409, {"error": "已存在启用的管理员，请直接登录"})
+                tokens = auth.active_tokens(data.get("authTokens") or [])
+                record = next((t for t in tokens if t.get("purpose") == "bootstrap"
+                               and auth.token_matches(t, TOKEN, code)), None)
+                if not record:
+                    record_login_failure("__bootstrap__", ip)
+                    return self._send(403, {"error": "绑定令牌不正确、已过期或已被使用"})
+                taken = find_user(data, username)
+                target = next((u for u in data.get("users", []) if u.get("role") == "admin"
+                               and u.get("state") == "pending_bind" and u.get("enabled", True) is not False), None)
+                if taken and taken is not target:
+                    return self._send(409, {"error": "该用户名已被使用"})
+                password_hash = auth.hash_password(password)
+                if target is None:
+                    target = build_user({"username": username, "role": "admin"})
+                    target["email"] = ""
+                    data["users"].append(target)
+                target["username"] = username
+                target["role"] = "admin"
+                target["enabled"] = True
+                target["state"] = "active"
+                target["passwordHash"] = password_hash
+                target["passwordUpdatedAt"] = now_iso()
+                target["lastLoginAt"] = now_iso()
+                data["authTokens"] = consume_token_record(tokens, record["id"])
+                save(data)
+                snapshot = dict(target)
+            clear_login_failures("__bootstrap__", ip)
+            sid = create_session(snapshot)
+            smtp_on = email_service_enabled()
+            print("[auth] 管理员初始化完成: %s" % snapshot["username"], flush=True)
+            return self._send_cookie(201, {"ok": True, "user": me_payload(snapshot, smtp_on, False)}, sid)
+
+        # ---- 成员首次绑定 / 无邮箱时的管理员令牌重置密码 ----
+        if parts == ["api", "auth", "bind"]:
+            body = raw_body or {}
+            blocked, retry = login_blocked("__bind__", ip)
+            if blocked:
+                return self._send(429, {"error": "尝试次数过多，请 %d 分钟后再试" % retry})
+            code = auth.normalize_token_code(body.get("token"))
+            if not code:
+                return self._send(400, {"error": "请输入 5 位数字绑定令牌"})
+            password, err = auth.validate_password(body.get("password"))
+            if err:
+                return self._send(400, {"error": err})
+            with LOCK:
+                data = load()
+                tokens = auth.active_tokens(data.get("authTokens") or [])
+                record = next((t for t in tokens if t.get("purpose") in ("invite", "reset")
+                               and auth.token_matches(t, TOKEN, code)), None)
+                if not record:
+                    record_login_failure("__bind__", ip)
+                    return self._send(403, {"error": "绑定令牌不正确、已过期或已被使用"})
+                user = find_user_by_id(data, record.get("userId"))
+                purpose = record.get("purpose")
+                if not user or user.get("enabled", True) is False:
+                    return self._send(403, {"error": "账号不存在或已停用"})
+                password_hash = auth.hash_password(password)
+                if purpose == "invite":
+                    if user.get("state") != "pending_bind":
+                        return self._send(409, {"error": "该账号已完成绑定，请直接登录"})
+                    user["passwordHash"] = password_hash
+                    user["passwordUpdatedAt"] = now_iso()
+                    user["state"] = "active"
                     user["lastLoginAt"] = now_iso()
+                    data["authTokens"] = consume_token_record(tokens, record["id"])
                     save(data)
-            sid = create_session(email, role)
-            return self._send_cookie(200, {"email": email, "role": role}, sid)
+                    snapshot = dict(user)
+                    uid = user["id"]
+                else:
+                    # reset：换新密码、踢掉所有旧会话与未使用令牌，不自动登录
+                    user["passwordHash"] = password_hash
+                    user["passwordUpdatedAt"] = now_iso()
+                    data["authTokens"] = [t for t in tokens if t.get("userId") != user["id"]]
+                    save(data)
+                    snapshot = None
+                    uid = user["id"]
+            clear_login_failures("__bind__", ip)
+            if purpose == "invite":
+                sid = create_session(snapshot)
+                smtp_on = email_service_enabled()
+                print("[auth] 成员完成首次绑定: %s" % snapshot.get("username"), flush=True)
+                return self._send_cookie(200, {"ok": True, "kind": "invite", "user": me_payload(snapshot, smtp_on, False)}, sid)
+            drop_user_sessions(uid)
+            print("[auth] 通过令牌重置密码成功: uid=%s" % uid, flush=True)
+            return self._send_cookie(200, {"ok": True, "kind": "reset", "message": "密码已重置，请使用令牌 + 密码登录"}, None)
+
+        # ---- 每次登录：用户名 + 密码 + 5 位一次性令牌（双因素） ----
+        if parts == ["api", "auth", "login"]:
+            body = raw_body or {}
+            username = auth.normalize_username(body.get("username"))
+            password = body.get("password") if isinstance(body.get("password"), str) else ""
+            code = auth.normalize_token_code(body.get("token") or body.get("tokenCode"))
+            if not username or not password or not code:
+                return self._send(400, {"error": "请输入用户名、密码和 5 位数字令牌"})
+            blocked, retry = login_blocked(username, ip)
+            if blocked:
+                return self._send(429, {"error": "尝试次数过多，请 %d 分钟后再试" % retry})
+            valid = False
+            snapshot = None
+            with LOCK:
+                data = load()
+                user = find_user(data, username)
+                if not is_active_user(user):
+                    auth.dummy_password_check(password)
+                else:
+                    password_ok = auth.verify_password(password, user.get("passwordHash"))
+                    tokens = auth.active_tokens(data.get("authTokens") or [])
+                    record = next((t for t in tokens if t.get("purpose") == "login"
+                                   and t.get("userId") == user["id"]
+                                   and auth.token_matches(t, TOKEN, code)), None)
+                    if password_ok and record:
+                        user["lastLoginAt"] = now_iso()
+                        data["authTokens"] = consume_token_record(tokens, record["id"])
+                        save(data)
+                        snapshot = dict(user)
+                        valid = True
+            if not valid:
+                record_login_failure(username, ip)
+                print("[auth] 登录失败 user=%s ip=%s" % (username[:40], ip), flush=True)
+                return self._send(401, {"error": "用户名、密码或令牌不正确"})
+            clear_login_failures(username, ip)
+            sid = create_session(snapshot)
+            smtp_on = email_service_enabled()
+            print("[auth] 登录成功 user=%s role=%s" % (snapshot["username"], snapshot.get("role")), flush=True)
+            return self._send_cookie(200, {"ok": True, "user": me_payload(snapshot, smtp_on, False)}, sid)
 
         if parts == ["api", "auth", "logout"]:
             drop_session(cookie_sid(self))
             return self._send_cookie(200, {"ok": True}, None)
 
+        # ---- 重置密码：必须先通过绑定邮箱验证码（邮箱未开启时不走此流程） ----
+        if parts == ["api", "auth", "password", "reset", "request"]:
+            body = raw_body or {}
+            if not email_service_enabled():
+                return self._send(503, {"error": "邮箱服务未开启，无法通过邮箱重置密码，请联系管理员重置"})
+            if not _rate_allow("reset-ip:" + ip, 10, 3600):
+                return self._send(429, {"error": "请求过于频繁，请稍后再试"})
+            username = auth.normalize_username(body.get("username"))
+            with LOCK:
+                data = load()
+                user = find_user(data, username)
+                snapshot = dict(user) if is_active_user(user) and user.get("emailVerified") and user.get("email") else None
+            generic = "如果该账号存在且已验证邮箱，重置验证码会发送到绑定邮箱"
+            if snapshot:
+                site = get_settings().get("siteName") or "站点状态"
+                ok, info = issue_email_code("reset_password", snapshot["id"], snapshot["email"], site)
+                if not ok and ("频繁" in info or "过多" in info):
+                    return self._send(429, {"error": info})
+            return self._send(200, {"ok": True, "message": generic})
+
+        if parts == ["api", "auth", "password", "reset", "confirm"]:
+            body = raw_body or {}
+            if not email_service_enabled():
+                return self._send(503, {"error": "邮箱服务未开启，无法通过邮箱重置密码，请联系管理员重置"})
+            username = auth.normalize_username(body.get("username"))
+            code = str(body.get("code") or "").strip()
+            password, err = auth.validate_password(body.get("password"))
+            if err:
+                return self._send(400, {"error": err})
+            with LOCK:
+                data = load()
+                user = find_user(data, username)
+                snapshot = dict(user) if is_active_user(user) and user.get("emailVerified") and user.get("email") else None
+            if not snapshot:
+                return self._send(400, {"error": "验证码不正确或已过期"})
+            ok, msg = check_email_code("reset_password", snapshot["id"], code)
+            if not ok:
+                return self._send(400, {"error": msg})
+            password_hash = auth.hash_password(password)
+            with LOCK:
+                data = load()
+                user = find_user_by_id(data, snapshot["id"])
+                if not is_active_user(user):
+                    return self._send(400, {"error": "账号不可用"})
+                user["passwordHash"] = password_hash
+                user["passwordUpdatedAt"] = now_iso()
+                data["authTokens"] = [t for t in data.get("authTokens", []) if t.get("userId") != user["id"]]
+                save(data)
+            drop_user_sessions(snapshot["id"])
+            print("[auth] 邮箱验证重置密码成功: %s" % snapshot["username"], flush=True)
+            return self._send_cookie(200, {"ok": True, "message": "密码已重置，请使用令牌 + 密码登录"}, None)
+
+        # ---- 绑定并验证邮箱（需要已登录会话） ----
+        if parts == ["api", "auth", "email", "request"]:
+            current = self._user()
+            if not current:
+                return self._send(401, {"error": "unauthorized"})
+            if not email_service_enabled():
+                return self._send(400, {"error": "邮箱服务未开启，无需绑定邮箱"})
+            body = raw_body or {}
+            email, err = auth.validate_email(body.get("email"))
+            if err:
+                return self._send(400, {"error": err})
+            with LOCK:
+                data = load()
+                user = find_user_by_id(data, current["id"])
+                if not is_active_user(user):
+                    return self._send(401, {"error": "unauthorized"})
+                if _email_claimed_by_other(data, email, user["id"]):
+                    return self._send(409, {"error": "该邮箱已被其他账号使用"})
+                uid = user["id"]
+            site = get_settings().get("siteName") or "站点状态"
+            ok, msg = issue_email_code("verify_email", uid, email, site)
+            if not ok:
+                return self._send(429, {"error": msg})
+            with LOCK:
+                data = load()
+                user = find_user_by_id(data, uid)
+                if user and is_active_user(user):
+                    user["pendingEmail"] = email
+                    save(data)
+            return self._send(200, {"ok": True, "message": "验证码已发送至 %s，10 分钟内有效" % email})
+
+        if parts == ["api", "auth", "email", "verify"]:
+            current = self._user()
+            if not current:
+                return self._send(401, {"error": "unauthorized"})
+            if not email_service_enabled():
+                return self._send(400, {"error": "邮箱服务未开启，无需验证邮箱"})
+            body = raw_body or {}
+            email, err = auth.validate_email(body.get("email"))
+            if err:
+                return self._send(400, {"error": err})
+            code = str(body.get("code") or "").strip()
+            with LOCK:
+                data = load()
+                user = find_user_by_id(data, current["id"])
+                if not is_active_user(user):
+                    return self._send(401, {"error": "unauthorized"})
+                pending = (user.get("pendingEmail") or "").lower()
+            if not pending or pending != email:
+                return self._send(400, {"error": "请先获取该邮箱的验证码"})
+            ok, msg = check_email_code("verify_email", current["id"], code)
+            if not ok:
+                return self._send(400, {"error": msg})
+            with LOCK:
+                data = load()
+                user = find_user_by_id(data, current["id"])
+                if not is_active_user(user) or (user.get("pendingEmail") or "").lower() != email:
+                    return self._send(400, {"error": "邮箱绑定状态已变更，请重新获取验证码"})
+                if _email_claimed_by_other(data, email, user["id"]):
+                    return self._send(409, {"error": "该邮箱已被其他账号使用"})
+                user["email"] = email
+                user["emailVerified"] = True
+                user["emailVerifiedAt"] = now_iso()
+                user["pendingEmail"] = ""
+                user["lastEmailReminderAt"] = None
+                save(data)
+                snapshot = dict(user)
+            print("[auth] 邮箱验证成功 user=%s" % snapshot["username"], flush=True)
+            return self._send(200, {"ok": True, "user": me_payload(snapshot, True, False)})
+
+        # ---- 令牌签发：CLI 用服务令牌；管理员也可在用户页为成员签发 ----
+        if parts == ["api", "auth", "tokens"]:
+            service = self._service_ok()
+            current = None if service else self._user()
+            if not service:
+                if not self._authorized("admin"):
+                    return self._deny("admin")
+                current = self._user()
+            body = raw_body or {}
+            purpose = str(body.get("purpose") or "").strip().lower()
+            if purpose not in auth.TOKEN_PURPOSES:
+                return self._send(400, {"error": "未知的令牌用途"})
+            username = auth.normalize_username(body.get("username"))
+            smtp_on = email_service_enabled()
+            with LOCK:
+                data = load()
+                target = None
+                if purpose == "bootstrap":
+                    if not service:
+                        return self._send(403, {"error": "初始化令牌只能通过服务器上的令牌工具生成"})
+                    if not bootstrap_required(data):
+                        return self._send(409, {"error": "已存在启用的管理员，无需初始化令牌"})
+                else:
+                    if not username:
+                        return self._send(400, {"error": "请指定用户名"})
+                    target = find_user(data, username)
+                    if not target:
+                        return self._send(404, {"error": "用户不存在"})
+                    if purpose == "invite":
+                        if target.get("state") != "pending_bind":
+                            return self._send(409, {"error": "该账号已完成绑定，请签发登录令牌"})
+                        if target.get("enabled", True) is False:
+                            return self._send(409, {"error": "账号已停用"})
+                    else:
+                        if not is_active_user(target):
+                            return self._send(409, {"error": "账号尚未完成绑定"})
+                    if purpose == "reset" and not service and smtp_on:
+                        return self._send(400, {"error": "邮箱服务已开启，请让成员通过绑定邮箱验证重置密码"})
+                record, code = issue_auth_token(data, purpose, target)
+                save(data)
+                uname = target.get("username") if target else ""
+                purpose_out = purpose
+                expires = record["expiresAt"]
+                ttl = token_ttl_for(purpose)
+            print("[token] issued purpose=%s user=%s by=%s" % (purpose_out, uname or "-", "service" if service else (current or {}).get("username")), flush=True)
+            return self._send(201, {"ok": True, "purpose": purpose_out, "username": uname, "code": code,
+                                    "expiresAt": iso_from_epoch(expires), "expiresAtEpoch": expires, "ttlSec": ttl})
+
+        # ---- 以下是需要登录的后台写操作 ----
         level = self._level_for(parts)
         if not self._authorized(level):
             return self._deny(level)
@@ -915,9 +1481,31 @@ class Handler(BaseHTTPRequestHandler):
         if body is None:
             return self._send(400, {"error": "invalid json"})
 
+        if len(parts) == 2 and parts == ["api", "users"]:
+            with LOCK:
+                data = load()
+                try:
+                    user = build_user(body)
+                except ValueError as exc:
+                    return self._send(400, {"error": str(exc)})
+                if find_user(data, user["username"]):
+                    return self._send(409, {"error": "用户名已存在"})
+                data["users"].insert(0, user)
+                try:
+                    record, code = issue_auth_token(data, "invite", user)
+                except Exception as exc:
+                    data["users"].remove(user)
+                    return self._send(500, {"error": "生成绑定令牌失败：%s" % exc})
+                save(data)
+                out = public_user(user)
+                invite = {"code": code, "expiresAt": iso_from_epoch(record["expiresAt"]),
+                          "expiresAtEpoch": record["expiresAt"], "ttlSec": INVITE_TOKEN_TTL}
+            print("[users] 新建待绑定成员: %s role=%s" % (out["username"], out["role"]), flush=True)
+            return self._send(201, {"user": out, "invite": invite})
+
         with LOCK:
             data = load()
-            # 新建
+            # 新建（事件/公告/维护/节点）
             if len(parts) == 2 and parts[0] == "api" and parts[1] in COLLECTIONS:
                 name = parts[1]
                 item = BUILDERS[name](body)
@@ -949,9 +1537,11 @@ class Handler(BaseHTTPRequestHandler):
 
         self._send(404, {"error": "not found"})
 
+    # ---------------- PATCH ----------------
+
     def do_PATCH(self):
         parts = self._parts()
-        # 与 do_POST 一致：先读掉请求体，否则鉴权失败时 body 会留在 keep-alive 连接里
+        # 先读掉请求体，否则鉴权失败时 body 会留在 keep-alive 连接里
         raw_body = self._read_body()
         level = self._level_for(parts)
         if not self._authorized(level):
@@ -962,37 +1552,82 @@ class Handler(BaseHTTPRequestHandler):
         if body is None:
             return self._send(400, {"error": "invalid json"})
         name = parts[1]
+        revoke_uid = None
         with LOCK:
             data = load()
             item = next((i for i in data[name] if i.get("id") == parts[2]), None)
             if not item:
                 return self._send(404, {"error": "not found"})
-            apply_update(name, item, body)
-            save(data)
-            return self._send(200, {name[:-1] if name.endswith("s") else name: item})
+            if name == "users":
+                if "role" in body:
+                    if body["role"] not in ROLES:
+                        return self._send(400, {"error": "无效的角色"})
+                    new_role = body["role"]
+                else:
+                    new_role = item.get("role") or "viewer"
+                if "enabled" in body:
+                    new_enabled = bool(body["enabled"])
+                else:
+                    new_enabled = item.get("enabled", True) is not False
+                if "username" in body:
+                    new_username, err = auth.validate_username(body["username"])
+                    if err:
+                        return self._send(400, {"error": err})
+                    other = find_user(data, new_username)
+                    if other and other is not item:
+                        return self._send(409, {"error": "用户名已被使用"})
+                    item["username"] = new_username
+                was_admin = is_active_admin(item)
+                if was_admin and (new_role != "admin" or not new_enabled):
+                    others = [u for u in data["users"] if u is not item and is_active_admin(u)]
+                    if not others:
+                        return self._send(400, {"error": "必须保留至少一个启用的管理员"})
+                item["role"] = new_role
+                if "enabled" in body:
+                    item["enabled"] = new_enabled
+                if "name" in body:
+                    item["name"] = text(body["name"], 40)
+                if item.get("enabled", True) is False:
+                    data["authTokens"] = [t for t in data.get("authTokens", []) if t.get("userId") != item["id"]]
+                    revoke_uid = item["id"]
+                save(data)
+                out = public_user(item)
+            else:
+                apply_update(name, item, body)
+                save(data)
+                out = item
+        if revoke_uid:
+            drop_user_sessions(revoke_uid)
+        return self._send(200, {name[:-1] if name.endswith("s") else name: out})
+
+    # ---------------- DELETE ----------------
 
     def do_DELETE(self):
         parts = self._parts()
+        raw_body = self._read_body()
         level = self._level_for(parts)
         if not self._authorized(level):
             return self._deny(level)
         if len(parts) != 3 or parts[0] != "api" or parts[1] not in COLLECTIONS:
             return self._send(404, {"error": "not found"})
         name = parts[1]
+        gone_uid = None
         with LOCK:
             data = load()
-            before = len(data[name])
             removed = [i for i in data[name] if i.get("id") == parts[2]]
+            if name == "users" and removed:
+                target = removed[0]
+                if is_active_admin(target) and not any(u is not target and is_active_admin(u) for u in data["users"]):
+                    return self._send(400, {"error": "必须保留至少一个启用的管理员"})
+                gone_uid = target.get("id")
+                data["authTokens"] = [t for t in data.get("authTokens", []) if t.get("userId") != gone_uid]
+            before = len(data[name])
             data[name] = [i for i in data[name] if i.get("id") != parts[2]]
             save(data)
-            if name == "users" and removed:
-                gone = (removed[0].get("email") or "").lower()
-                with SESS_LOCK:
-                    sessions = load_sessions()
-                    keep = {k: v for k, v in sessions.items() if (v.get("email") or "").lower() != gone}
-                    if len(keep) != len(sessions):
-                        save_sessions(keep)
-            return self._send(200, {"deleted": before - len(data[name])})
+            deleted = before - len(data[name])
+        if gone_uid:
+            drop_user_sessions(gone_uid)
+        return self._send(200, {"deleted": deleted})
 
     def log_message(self, fmt, *args):
         print("[%s] %s" % (now_iso(), fmt % args), flush=True)
@@ -1001,13 +1636,12 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8099"))
     os.makedirs(os.path.dirname(DATA) or ".", exist_ok=True)
-    print("status-api :%d data=%s token=%s" % (port, DATA, "set" if TOKEN else "MISSING"), flush=True)
+    print("status-api :%d data=%s token=%s version=%s" % (port, DATA, "set" if TOKEN else "MISSING", APP_VERSION), flush=True)
     try:
-        ensure_users()
+        if migrate_auth_schema():
+            print("[auth] 已迁移到 v2 认证数据（旧账号需用绑定令牌激活）", flush=True)
     except Exception as exc:
-        print("seed users failed: %r" % (exc,), flush=True)
-    try:
-        init_setup_token()
-    except Exception as exc:
-        print("init setup token failed: %r" % (exc,), flush=True)
+        print("[auth] schema migration failed: %r" % (exc,), flush=True)
+    if not TOKEN:
+        print("[auth] 警告：ADMIN_TOKEN 未设置，令牌工具与管理接口将不可用", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

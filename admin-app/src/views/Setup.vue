@@ -1,152 +1,137 @@
 <script setup>
-import { ref, onMounted } from "vue";
-import { get, post } from "../api";
+import { ref, computed } from "vue";
+import { post } from "../api";
+import PasswordRules from "../components/PasswordRules.vue";
 
 const emit = defineEmits(["done"]);
 
 const token = ref("");
-const email = ref("");
-const smtpHost = ref("");
-const smtpPort = ref(465);
-const smtpUser = ref("");
-const smtpPass = ref("");
-const smtpFrom = ref("");
-const smtpSecure = ref(true);
+const username = ref("");
+const password = ref("");
+const confirm = ref("");
+const showPassword = ref(false);
 const msg = ref("");
 const msgOk = ref(false);
 const busy = ref(false);
 
-function note(text, ok) {
+const passwordOk = computed(() => {
+  const p = password.value;
+  return p.length >= 30 && p.length <= 128 && /[A-Z]/.test(p) && /[a-z]/.test(p) && /[0-9]/.test(p);
+});
+
+function note(text, good) {
   msg.value = text || "";
-  msgOk.value = !!ok;
+  msgOk.value = !!good;
 }
 
 async function submit() {
   if (busy.value) return;
-  if (!token.value.trim()) {
-    note("请填写初始化令牌（见容器日志）", false);
+  const code = token.value.trim();
+  if (!/^\d{5}$/.test(code)) {
+    note("请输入令牌工具生成的 5 位数字绑定令牌", false);
     return;
   }
-  if (!email.value.trim() || !email.value.includes("@")) {
-    note("请填写有效的管理员邮箱", false);
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{2,31}$/.test(username.value.trim())) {
+    note("用户名需为 3–32 位，仅限字母、数字、下划线、点或连字符，且以字母或数字开头", false);
+    return;
+  }
+  if (!passwordOk.value) {
+    note("密码需为 30–128 个字符，并同时包含英文大写、英文小写和数字", false);
+    return;
+  }
+  if (password.value !== confirm.value) {
+    note("两次输入的密码不一致", false);
     return;
   }
   busy.value = true;
   try {
-    const body = {
-      token: token.value.trim(),
-      email: email.value.trim(),
-      smtp: smtpHost.value.trim()
-        ? {
-            smtpHost: smtpHost.value.trim(),
-            smtpPort: Number(smtpPort.value) || 465,
-            smtpUser: smtpUser.value.trim(),
-            smtpPass: smtpPass.value,
-            smtpFrom: smtpFrom.value.trim(),
-            smtpSecure: smtpSecure.value
-          }
-        : null
-    };
-    const res = await post("/api/setup", body);
-    note("初始化完成，正在进入后台…", true);
-    emit("done", res);
+    await post("/api/auth/bootstrap", {
+      token: code,
+      username: username.value.trim(),
+      password: password.value
+    });
+    note("管理员初始化完成，正在进入后台…", true);
+    password.value = "";
+    confirm.value = "";
+    emit("done");
   } catch (e) {
-    note(e.message, false);
+    note(e.message || "初始化失败", false);
   } finally {
     busy.value = false;
   }
 }
-
-onMounted(async () => {
-  try {
-    const res = await get("/api/setup");
-    if (!res.needed) emit("done", null);
-  } catch {
-    /* 探测失败时保持安装页，提交时后端会再次校验 */
-  }
-});
 </script>
 
 <template>
-  <div class="login-wrap">
-    <div class="login-card setup-card">
-      <h1>首次安装</h1>
-      <p class="sub">创建第一个管理员账号，并可选配置邮件服务</p>
+  <div class="login-wrap auth-bg">
+    <div class="auth-card wide">
+      <div class="auth-brand">Watchpost <span>/ 哨塔</span></div>
+      <h1>初始化管理员</h1>
+      <p class="sub">首次使用：用令牌工具生成 5 位绑定令牌，再设置管理员用户名与密码。</p>
 
-      <div class="setup-hint">
-        初始化令牌已打印在服务启动日志中：
-        <code>{{ "docker compose logs status-api" }}</code>
+      <div class="auth-hint">
+        <div class="auth-hint-title">在服务器上运行令牌工具</div>
+        <code>python server/token_tool.py bootstrap</code>
+        <p>Docker 部署：<code>docker compose exec status-api python token_tool.py bootstrap</code></p>
+        <p>令牌一次性使用，默认 30 分钟内有效。管理员无需验证邮箱即可直接进入后台。</p>
       </div>
 
-      <label>初始化令牌</label>
-      <input v-model="token" type="text" placeholder="启动日志里的那串字符" autocomplete="off" />
+      <form autocomplete="off" @submit.prevent="submit">
+        <label for="setup-token">绑定令牌（5 位数字）</label>
+        <input
+          id="setup-token"
+          v-model="token"
+          class="code-input token-look"
+          type="text"
+          inputmode="numeric"
+          pattern="[0-9]*"
+          maxlength="5"
+          autocomplete="one-time-code"
+          placeholder="00000"
+        />
 
-      <label>管理员邮箱</label>
-      <input v-model="email" type="text" placeholder="you@example.com" autocomplete="username" />
-      <p class="muted setup-note">登录后台用这个邮箱接收验证码，不设密码。</p>
+        <label for="setup-username">管理员用户名</label>
+        <input
+          id="setup-username"
+          v-model="username"
+          type="text"
+          maxlength="32"
+          autocomplete="username"
+          autocapitalize="none"
+          spellcheck="false"
+          placeholder="例如 admin"
+        />
 
-      <h2 class="setup-section">邮件服务（可选，可稍后在后台配置）</h2>
-      <div class="row2">
-        <div><label>SMTP 服务器</label><input v-model="smtpHost" type="text" placeholder="smtp.example.com" /></div>
-        <div><label>端口</label><input v-model="smtpPort" type="number" placeholder="465" /></div>
-      </div>
-      <div class="row2">
-        <div><label>账号</label><input v-model="smtpUser" type="text" placeholder="noreply@example.com" /></div>
-        <div><label>密码 / 授权码</label><input v-model="smtpPass" type="password" autocomplete="new-password" /></div>
-      </div>
-      <div class="row2">
-        <div><label>发件人（可空）</label><input v-model="smtpFrom" type="text" placeholder="默认与账号相同" /></div>
-        <div>
-          <label>加密方式</label>
-          <select v-model="smtpSecure">
-            <option :value="true">SSL（465，推荐）</option>
-            <option :value="false">STARTTLS（587）</option>
-          </select>
+        <label for="setup-password">管理员密码</label>
+        <div class="field-row">
+          <input
+            id="setup-password"
+            v-model="password"
+            :type="showPassword ? 'text' : 'password'"
+            autocomplete="new-password"
+            placeholder="设置一个强密码"
+          />
+          <button type="button" class="ghost" @click="showPassword = !showPassword">
+            {{ showPassword ? "隐藏" : "显示" }}
+          </button>
         </div>
-      </div>
-      <p class="muted setup-note">
-        不填也能完成安装，之后在后台「通知」页补配；但没配好之前收不到验证码，只能用日志里的验证码登录。
-      </p>
+        <PasswordRules :password="password" />
 
-      <div class="row-actions">
-        <button class="primary" :disabled="busy" @click="submit">完成安装</button>
-        <span class="msg" :class="msgOk ? 'ok' : 'err'">{{ msg }}</span>
-      </div>
+        <label for="setup-confirm">确认密码</label>
+        <input
+          id="setup-confirm"
+          v-model="confirm"
+          :type="showPassword ? 'text' : 'password'"
+          autocomplete="new-password"
+          placeholder="再次输入密码"
+        />
+
+        <button class="primary auth-submit" type="submit" :disabled="busy">
+          {{ busy ? "正在绑定…" : "绑定并进入后台" }}
+        </button>
+      </form>
+      <div class="login-note" :class="msgOk ? 'ok' : 'err'" role="status">{{ msg }}</div>
+      <p class="auth-foot">管理员不强制验证邮箱；若邮箱服务已开启，系统会每小时提醒一次绑定验证。</p>
     </div>
   </div>
 </template>
-
-<style scoped>
-.setup-card {
-  max-width: 520px;
-}
-
-.setup-hint {
-  font-size: 12px;
-  line-height: 1.7;
-  color: var(--ink-3);
-  background: #f7f8f9;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 8px 10px;
-  margin-bottom: 12px;
-}
-
-.setup-hint code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11.5px;
-  color: var(--ink-2);
-}
-
-.setup-note {
-  font-size: 11.5px;
-  margin: 4px 0 10px;
-}
-
-.setup-section {
-  font-size: 13px;
-  margin: 18px 0 8px;
-  padding-top: 12px;
-  border-top: 1px solid var(--line);
-}
-</style>

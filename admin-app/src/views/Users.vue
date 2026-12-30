@@ -1,12 +1,25 @@
 <script setup>
-import { ref, onMounted } from "vue";
+import { ref, computed, onMounted, onBeforeUnmount } from "vue";
 import { get, post, patch, del, fmt } from "../api";
-import { session, isAdmin, roleLabel } from "../store";
+import { session, isAdmin } from "../store";
 
 const list = ref([]);
+const loading = ref(true);
 const msg = ref("");
 const msgOk = ref(false);
-const form = ref({ email: "", role: "viewer", name: "" });
+const busy = ref(false);
+const form = ref({ username: "", role: "viewer", name: "" });
+const shownToken = ref(null);
+const copied = ref(false);
+
+const activeCount = computed(() => list.value.filter((u) => u.state === "active").length);
+const pendingCount = computed(() => list.value.filter((u) => u.state !== "active").length);
+
+const ROLE_OPTIONS = [
+  { value: "admin", label: "管理员（全部权限）" },
+  { value: "maintainer", label: "维护人员（可操作，不能管账号）" },
+  { value: "viewer", label: "只读（只能看概览）" }
+];
 
 function roleClass(role) {
   return role === "admin" ? "monitoring" : role === "maintainer" ? "investigating" : "resolved";
@@ -17,114 +30,220 @@ function note(text, ok) {
   msgOk.value = !!ok;
 }
 
+function isSelf(u) {
+  return u.id === session.id;
+}
+
 async function load() {
   try {
     const data = await get("/api/users");
     list.value = data.users || [];
   } catch (e) {
     note("加载失败：" + e.message, false);
+  } finally {
+    loading.value = false;
   }
+}
+
+function presentToken(res, label) {
+  copied.value = false;
+  shownToken.value = {
+    code: res.code,
+    username: res.username || "",
+    label,
+    expiresAt: res.expiresAt,
+    ttlSec: res.ttlSec
+  };
 }
 
 async function add() {
-  if (!form.value.email.includes("@")) {
-    note("请填写正确邮箱", false);
+  if (busy.value) return;
+  const username = form.value.username.trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{2,31}$/.test(username)) {
+    note("用户名需为 3–32 位，仅限字母、数字、下划线、点或连字符，且以字母或数字开头", false);
     return;
   }
+  busy.value = true;
   try {
-    await post("/api/users", form.value);
-    note("已添加", true);
-    form.value = { email: "", role: "viewer", name: "" };
-    load();
+    const res = await post("/api/users", { username, role: form.value.role, name: form.value.name.trim() });
+    note("成员已创建，状态为「待绑定」。请把绑定令牌交给成员完成首次绑定。", true);
+    form.value = { username: "", role: "viewer", name: "" };
+    await load();
+    presentToken({ ...res.invite, username: res.user.username }, "成员首次绑定令牌");
   } catch (e) {
-    note("失败：" + e.message, false);
+    note("创建失败：" + e.message, false);
+  } finally {
+    busy.value = false;
   }
 }
 
-async function saveRole(id, role) {
+async function issue(u, purpose) {
   try {
-    await patch(`/api/users/${id}`, { role });
-    load();
+    const res = await post("/api/auth/tokens", { purpose, username: u.username });
+    const label = {
+      invite: "成员首次绑定令牌",
+      login: "登录令牌（仅本次登录有效）",
+      reset: "重置凭据令牌（邮箱未开启时的通道）"
+    }[purpose] || "一次性令牌";
+    presentToken(res, label);
+    note("已签发新的 " + label + "，旧令牌同时失效。", true);
   } catch (e) {
-    alert(e.message);
+    note("签发失败：" + e.message, false);
   }
 }
 
-async function toggle(id, enabled) {
+async function copyToken() {
+  if (!shownToken.value) return;
+  const code = shownToken.value.code;
   try {
-    await patch(`/api/users/${id}`, { enabled: !enabled });
-    load();
-  } catch (e) {
-    alert(e.message);
+    await navigator.clipboard.writeText(code);
+    copied.value = true;
+  } catch {
+    copied.value = false;
+    note("浏览器不允许自动复制，请手动选中令牌复制。", false);
   }
 }
 
-async function remove(id) {
-  if (!confirm("删除该用户？其登录会话会立即失效。")) return;
+async function saveRole(u, role) {
   try {
-    await del(`/api/users/${id}`);
-    load();
+    await patch(`/api/users/${u.id}`, { role });
+    await load();
+    note("角色已更新", true);
   } catch (e) {
-    alert(e.message);
+    note(e.message, false);
+    await load();
   }
 }
 
-onMounted(load);
+async function toggle(u) {
+  try {
+    await patch(`/api/users/${u.id}`, { enabled: u.enabled === false });
+    await load();
+    note(u.enabled === false ? "账号已启用" : "账号已停用，其会话与未使用令牌已失效", true);
+  } catch (e) {
+    note(e.message, false);
+  }
+}
+
+async function remove(u) {
+  if (!confirm(`删除成员「${u.username}」？其登录会话与令牌会立即失效，操作不可恢复。`)) return;
+  try {
+    await del(`/api/users/${u.id}`);
+    await load();
+    note("已删除成员 " + u.username, true);
+  } catch (e) {
+    note(e.message, false);
+  }
+}
+
+function mailStatus(u) {
+  if (u.state !== "active") return "绑定后设置密码；邮箱开启时还需绑定并验证邮箱";
+  if (!session.emailServiceEnabled) return "邮箱服务未开启 · 无需验证邮箱";
+  if (u.emailVerified) return "邮箱已验证 · " + u.email;
+  return (u.email ? "邮箱未验证 · " + u.email : "未绑定邮箱") + (u.role === "admin" ? " · 管理员每小时提醒一次" : " · 成员使用后台前必须完成验证");
+}
+
+function onKeydown(e) {
+  if (e.key === "Escape") shownToken.value = null;
+}
+
+onMounted(() => {
+  load();
+  window.addEventListener("keydown", onKeydown);
+});
+onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
 </script>
 
 <template>
   <div class="page-head">
     <h1>用户</h1>
-    <span>{{ list.length ? "共 " + list.length + " 人" : "" }}</span>
+    <span v-if="list.length">共 {{ list.length }} 人 · 已激活 {{ activeCount }} · 待绑定 {{ pendingCount }}</span>
+  </div>
+
+  <div v-if="isAdmin()" class="card auth-rules">
+    <h2>成员接入流程</h2>
+    <div class="flow-grid">
+      <div><b>01</b><span>管理员创建成员，系统生成 5 位一次性绑定令牌（只显示一次）。</span></div>
+      <div><b>02</b><span>成员在登录页「首次绑定」输入令牌并设置 30–128 位强密码。</span></div>
+      <div><b>03</b><span>邮箱服务开启时，普通成员还必须绑定并验证邮箱才能使用后台。</span></div>
+      <div><b>04</b><span>以后每次登录都要：用户名 + 密码 + 新的登录令牌。</span></div>
+    </div>
   </div>
 
   <div v-if="isAdmin()" class="card">
-    <h2>添加用户</h2>
+    <h2>创建成员</h2>
     <div class="row2">
-      <div><label>邮箱</label><input v-model="form.email" type="text" placeholder="someone@example.com" /></div>
       <div>
-        <label>角色</label>
-        <select v-model="form.role">
-          <option value="admin">管理员（全部权限）</option>
-          <option value="maintainer">维护人员（可操作，不能管账号）</option>
-          <option value="viewer">只读（只能看概览）</option>
+        <label for="new-username">用户名</label>
+        <input id="new-username" v-model="form.username" type="text" maxlength="32" autocapitalize="none" spellcheck="false" placeholder="3–32 位字母、数字、_ . -" autocomplete="off" />
+      </div>
+      <div>
+        <label for="new-role">角色</label>
+        <select id="new-role" v-model="form.role">
+          <option v-for="r in ROLE_OPTIONS" :key="r.value" :value="r.value">{{ r.label }}</option>
         </select>
       </div>
     </div>
-    <label>备注名（可空）</label>
-    <input v-model="form.name" type="text" placeholder="例如：值班同事" />
+    <label for="new-name">备注名（可空）</label>
+    <input id="new-name" v-model="form.name" type="text" maxlength="40" placeholder="例如：值班同事" autocomplete="off" />
     <div class="row-actions">
-      <button class="primary" @click="add">添加</button>
-      <span class="msg" :class="msgOk ? 'ok' : 'err'">{{ msg }}</span>
+      <button class="primary" :disabled="busy" @click="add">{{ busy ? "正在创建…" : "创建成员并生成绑定令牌" }}</button>
+      <span class="msg" :class="msgOk ? 'ok' : 'err'" role="status">{{ msg }}</span>
     </div>
+    <p class="field-hint">新成员不能由管理员代设密码：必须本人用绑定令牌完成首次绑定并设置密码。</p>
   </div>
 
   <div class="card">
-    <h2>已授权用户</h2>
-    <p v-if="!list.length" class="empty">还没有用户</p>
-    <div v-for="u in list" :key="u.id" class="item">
-      <div class="item-h">
-        <span class="badge" :class="roleClass(u.role)">{{ roleLabel(u.role) }}</span>
-        {{ u.email }}
-        <span v-if="u.email.toLowerCase() === (session.email || '').toLowerCase()" class="muted">（当前账号）</span>
+    <h2>成员账号</h2>
+    <p v-if="loading" class="empty">加载中…</p>
+    <p v-else-if="!list.length" class="empty">还没有成员</p>
+    <div v-for="u in list" :key="u.id" class="item user-item">
+      <div class="user-head">
+        <span class="user-name">{{ u.username }}</span>
+        <span v-if="u.name" class="muted">{{ u.name }}</span>
+        <span class="badge" :class="roleClass(u.role)">{{ u.role === "admin" ? "管理员" : u.role === "maintainer" ? "维护人员" : "只读" }}</span>
+        <span class="badge" :class="u.state === 'active' ? 'resolved' : 'pending'">{{ u.state === "active" ? "正常" : "待绑定" }}</span>
+        <span v-if="isSelf(u)" class="badge self-badge">当前账号</span>
+        <span v-if="u.enabled === false" class="badge danger-badge">已停用</span>
       </div>
       <div class="item-s">
-        <template v-if="u.name">{{ u.name }} · </template>
-        加入 {{ fmt(u.createdAt) }} · 最后登录 {{ u.lastLoginAt ? fmt(u.lastLoginAt) : "从未" }}
-        <template v-if="u.enabled === false"> · 已停用</template>
+        创建 {{ fmt(u.createdAt) }} · 最后登录 {{ u.lastLoginAt ? fmt(u.lastLoginAt) : "从未" }}
+        <template v-if="u.passwordUpdatedAt"> · 密码更新 {{ fmt(u.passwordUpdatedAt) }}</template>
       </div>
-      <div v-if="isAdmin()" class="row-actions">
-        <select :value="u.role" @change="saveRole(u.id, $event.target.value)">
+      <div class="user-mail" :class="{ ok: u.emailVerified, warn: u.state === 'active' && session.emailServiceEnabled && !u.emailVerified }">
+        {{ mailStatus(u) }}
+      </div>
+      <div v-if="isAdmin()" class="row-actions user-actions">
+        <template v-if="u.state !== 'active'">
+          <button class="primary" @click="issue(u, 'invite')">生成绑定令牌</button>
+        </template>
+        <template v-else>
+          <button @click="issue(u, 'login')">生成登录令牌</button>
+          <button v-if="!session.emailServiceEnabled" @click="issue(u, 'reset')">生成重置令牌</button>
+        </template>
+        <select v-if="!isSelf(u)" :value="u.role" aria-label="修改角色" @change="saveRole(u, $event.target.value)">
           <option value="admin">管理员</option>
           <option value="maintainer">维护人员</option>
           <option value="viewer">只读</option>
         </select>
-        <button @click="toggle(u.id, u.enabled !== false)">{{ u.enabled === false ? "启用" : "停用" }}</button>
-        <button
-          v-if="u.email.toLowerCase() !== (session.email || '').toLowerCase()"
-          class="danger"
-          @click="remove(u.id)"
-        >删除</button>
+        <button v-if="!isSelf(u)" @click="toggle(u)">{{ u.enabled === false ? "启用" : "停用" }}</button>
+        <button v-if="!isSelf(u)" class="danger" @click="remove(u)">删除</button>
+      </div>
+    </div>
+    <p v-if="isAdmin()" class="field-hint">
+      登录令牌默认 5 分钟内有效、只能使用一次；重新生成会让该成员的旧令牌立即失效。邮箱服务开启时，重置密码走绑定邮箱验证码；未开启时可用「生成重置令牌」。
+    </p>
+  </div>
+
+  <div v-if="shownToken" class="modal-mask" role="dialog" aria-modal="true" aria-labelledby="token-modal-title" @click.self="shownToken = null">
+    <div class="modal-card token-card">
+      <div class="eyebrow">{{ shownToken.label }}</div>
+      <h2 id="token-modal-title">{{ shownToken.username }}</h2>
+      <div class="token-display" aria-label="5 位一次性令牌">{{ shownToken.code }}</div>
+      <p class="token-expire">有效期至 {{ fmt(shownToken.expiresAt) }}，仅可使用一次。关闭后不会再次显示。</p>
+      <div class="row-actions token-actions">
+        <button class="primary" @click="copyToken">{{ copied ? "已复制" : "复制令牌" }}</button>
+        <button @click="shownToken = null">我已转交，关闭</button>
       </div>
     </div>
   </div>

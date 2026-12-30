@@ -32,6 +32,19 @@ check "匿名读完整设置" 401 "$(code /api/settings/full)"
 anon_post=$(curl -sk -o /dev/null -w '%{http_code}' -X POST --resolve "$DOMAIN:443:127.0.0.1" \
   "https://$DOMAIN/api/incidents" -H 'Content-Type: application/json' -d '{}')
 check "匿名建事件" 401 "$anon_post"
+anon_token=$(curl -sk -o /dev/null -w '%{http_code}' -X POST --resolve "$DOMAIN:443:127.0.0.1" \
+  "https://$DOMAIN/api/auth/tokens" -H 'Content-Type: application/json' -d '{"purpose":"login","username":"admin"}')
+check "匿名签发令牌" 401 "$anon_token"
+legacy_login=$(curl -sk -o /dev/null -w '%{http_code}' -X POST --resolve "$DOMAIN:443:127.0.0.1" \
+  "https://$DOMAIN/api/auth/request-code" -H 'Content-Type: application/json' -d '{"email":"x@example.com"}')
+check "旧邮箱验证码登录已下线" 410 "$legacy_login"
+auth_status=$(curl -sk --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/api/auth/status")
+case "$auth_status" in
+  *'"tokenDigits": 5'*'"passwordMin": 30'*'"passwordMax": 128'*)
+    printf '  [OK]   %-34s 5 位令牌 / 30–128 位密码\n' "v0.2 认证策略" ;;
+  *)
+    printf '  [FAIL] %-34s 未返回 v0.2 认证策略：%s\n' "v0.2 认证策略" "$auth_status"; FAIL=$((FAIL+1)) ;;
+esac
 
 echo "== 4. 安全头 =="
 for h in strict-transport-security x-content-type-options x-frame-options content-security-policy referrer-policy; do
@@ -60,8 +73,11 @@ fi
 echo "== 6. 密钥与权限 =="
 perm=$(stat -c '%a' /opt/watchpost/.env 2>/dev/null)
 check ".env 权限" 600 "$perm"
-dev=$(grep '^DEV_ECHO_CODE=' /opt/watchpost/.env | cut -d= -f2)
-check "开发模式已关闭" 0 "$dev"
+if grep -q '^ADMIN_TOKEN=change-me' /opt/watchpost/.env 2>/dev/null; then
+  printf '  [FAIL] %-34s 仍是模板默认值\n' "ADMIN_TOKEN 已修改"; FAIL=$((FAIL+1))
+else
+  printf '  [OK]   %-34s 非模板默认值\n' "ADMIN_TOKEN 已修改"
+fi
 
 echo
 if [ "$FAIL" -eq 0 ]; then

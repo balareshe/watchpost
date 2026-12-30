@@ -14,7 +14,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-COPY server/app.py server/watch.py /app/
+COPY server/app.py server/watch.py server/auth_core.py server/mail_templates.py server/token_tool.py /app/
 COPY collector/collect.py /app/collect.py
 COPY VERSION /app/VERSION
 

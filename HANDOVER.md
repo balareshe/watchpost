@@ -1,5 +1,7 @@
 # Watchpost 交接文档
 
+> **v0.2.0 重要变更**：后台认证已重建为「令牌 + 密码」双因素，新增首次绑定、成员激活、强制邮箱验证、密码重置和响应式 HTML 邮件模板。接手请先读 [docs/AUTH.md](docs/AUTH.md)；下文第 25–27 条关于旧安装向导的记录仅作历史参考，相关接口与向导已移除。
+
 面向接手维护的人：项目是什么、文件在哪、怎么部署更新、出问题怎么查、以及我们踩过的坑。
 
 > 私有部署信息（域名、服务器地址、账号、凭据位置）**不要写进这个文件**。
@@ -38,7 +40,11 @@
 | `docker-compose.dev.yml` | 本地调试覆盖（挂载源码 + 本地构建） | 只影响开发 |
 | `Dockerfile` | 核心镜像（api / watcher / collector 共用） | 三个容器 |
 | `.env.example` | 配置模板 | 新部署 |
-| `server/app.py` | 业务 API：事件 / 公告 / 维护 / 节点 / 用户 / 设置 / 登录 | 后台全功能 |
+| `server/app.py` | 业务 API + v0.2 认证接口（登录/绑定/邮箱验证/重置/令牌签发/用户管理） | 后台全功能 |
+| `server/auth_core.py` | 密码策略、scrypt 哈希、5 位令牌生成与 HMAC 摘要、邮箱校验 | 所有认证安全边界 |
+| `server/mail_templates.py` | 响应式 HTML + 纯文本邮件模板（验证码/重置/事件/测试） | 所有外发邮件外观与转义 |
+| `server/token_tool.py` | 本机令牌工具 CLI（bootstrap/login/invite/reset/status），已 COPY 进镜像 `/app/` | 登录令牌与首绑 |
+| `tests/test_auth_core.py` | 认证原语、密码边界、令牌绑定、模板转义/响应式单测 | CI backend |
 | `server/watch.py` | 后台任务：失败重试→开单、慢响应记录、邮件通知、RSS、自定义节点探测 | 自动化行为 |
 | `collector/collect.py` | 把 Gatus 的 SQLite 导成 `web/data/status.json` | 状态页数据 |
 | `config/gatus/config.yaml` | 探针定义（名称、URL、间隔、条件） | 监控目标 |
@@ -50,6 +56,7 @@
 | `deploy/verify.sh` | 验收检查：页面 / 敏感路径 / 鉴权 / 安全头 / 容器 / 密钥权限 | 上线自检 |
 | `.github/workflows/ci.yml` | CI：Python 语法+冒烟、前端构建、compose 校验 | PR 质量 |
 | `.github/workflows/release.yml` | 打 tag 自动构建镜像推 GHCR（amd64+arm64） | 镜像发布 |
+| `docs/AUTH.md` | v0.2 认证/令牌工具/邮箱验证/重置/邮件模板/迁移完整规范 | 认证改造与运维 |
 | `docs/ARCHITECTURE.md` | 设计决策与取舍（为什么不用数据库、为什么先重试再开单） | 架构理解 |
 | `docs/USAGE.md` | 使用手册（首次登录、后台各页面、前台说明、备份升级） | 用户上手 |
 | `VERSION` | 版本号，`/api/health` 与后台侧栏显示 | 版本标识 |
@@ -86,9 +93,13 @@ watchpost_caddy-config   Caddy 配置缓存
 ### 镜像方式（推荐）
 
 ```bash
-cp .env.example .env      # 至少改 ADMIN_TOKEN、ADMIN_EMAILS
+cp .env.example .env      # 至少改 ADMIN_TOKEN（随机 24 位以上）
 docker compose pull
 docker compose up -d
+# 首次绑定管理员：生成 5 位初始化令牌，再到 /admin/ 设置管理员用户名与密码
+docker compose exec status-api python token_tool.py bootstrap
+# 以后每次登录前为该账号签发新的 5 位登录令牌
+docker compose exec status-api python token_tool.py login <用户名>
 sh deploy/verify.sh <域名>
 ```
 
@@ -119,12 +130,13 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 
 | 变量 | 必填 | 说明 |
 |---|---|---|
-| `ADMIN_TOKEN` | ✅ | 服务令牌，watcher 调 API 用；随机 24 位以上 |
-| `ADMIN_EMAILS` | — | 可登录后台的邮箱，逗号分隔；首次启动自动建账号。**留空则走首次安装向导**（v0.1.2 起） |
+| `ADMIN_TOKEN` | ✅ | 根服务令牌：watcher 调 API、令牌工具签发一次性令牌（HMAC 密钥也由它派生）；随机 24 位以上，泄露即轮换 |
+| `ADMIN_EMAILS` | — | v0.2 起已废弃：仅空库迁移时播种待绑定管理员，不再赋予登录权限 |
+| `LOGIN_TOKEN_TTL` / `INVITE_TOKEN_TTL` / `BOOTSTRAP_TOKEN_TTL` / `RESET_TOKEN_TTL` | — | 一次性令牌有效期秒，默认 300 / 3600 / 1800 / 1800 |
+| `SMTP_HOST` + `SMTP_USER` | — | 两者都可用即视为邮箱服务开启：普通成员强制验证邮箱、管理员每小时提醒；未开启则全员免邮箱验证 |
 | `DOMAIN` / `PUBLIC_URL` | ✅ | 域名与完整地址（Caddy 模板变量 / 通知链接） |
 | `WATCHPOST_VERSION` | — | 镜像版本，空则 `latest` |
 | `SMTP_HOST/PORT/USER/PASS/FROM/SECURE` | — | 邮件；也可在后台「通知」页配置（后台优先） |
-| `DEV_ECHO_CODE` | — | 调试用：把验证码回显到登录框，**生产必须为 0** |
 | `RETRY_TIMES` / `RETRY_GAP_SEC` | — | 失败重试次数与间隔，全失败才升红开单 |
 | `FAIL_THRESHOLD` | — | 连续失败多少次才进入「重试 → 开单」流程，默认 1（一次失败就重试确认） |
 | `SLOW_MS` / `SLOW_STREAK` | — | 慢响应阈值（ms）与连续次数 |
@@ -234,7 +246,7 @@ sh deploy/verify.sh <域名>                         # 分组逐项验收
 23. **慢响应工单别用标题文案当标识**：去重和自动关闭都靠 `is_slow_incident()`，后台一改模板就失效。现在写入 `kind: "slow"`，老数据仍按「silent + 标题」回退。
 24. **dev 模式改 `collector/collect.py` 不生效**：镜像里执行的是 `/app/collect.py` 这份拷贝，只挂 `./collector` 没用；dev 覆盖已把 command 改成走挂载路径。
 
-### 2026-11 新增（v0.1.2）
+### 2026-11 新增（v0.1.2，历史记录；安装向导已被 v0.2.0 认证重建取代）
 
 25. **首次安装向导**：不填 `ADMIN_EMAILS` 时没有账号可登录（历史设计缺陷）。现在 `/admin/` 会自动进安装页，令牌从日志取。见 README「快速开始」。
 26. **安装接口必须默认关闭**：`GET /api/setup` 只报 `needed`；`POST` 需要一次性令牌、单 IP 限流、且 `users` 非空时永久拒绝，否则就是公网抢注后门。
@@ -243,6 +255,18 @@ sh deploy/verify.sh <域名>                         # 分组逐项验收
 29. **新增 API 必须同时在 Caddyfile 里加白名单**：`/api/*` 的兜底是转发给 Gatus，不是给 API。v0.1.2 加了 `/api/setup` 却忘了改 Caddyfile，表现为 `Cannot GET /api/setup`（请求进了 Gatus），而直连容器 8099 一切正常——排查时先 `docker exec` 直连绕过 Caddy 定位。改完 `caddy validate` + `caddy reload` 热加载，不用重启容器。
 
 ---
+
+### v0.2.0 认证重建与邮件模板（2026-12）
+
+- 设计、状态机、API、迁移和安全取舍全部见 [docs/AUTH.md](docs/AUTH.md)，不要只改前端提示：普通成员的强制邮箱验证由 `_authorized()` 在服务端执行，返回 `403 code=EMAIL_REQUIRED`。
+- 旧数据 `authSchema != 2` 启动时自动迁移：旧用户保留但 `state=pending_bind`、无密码、旧邮箱不计已验证；旧会话无 `uid` 丢弃；旧 `ADMIN_EMAILS` 不再能登录。bootstrap 会优先认领第一位待绑定管理员记录并允许设置新用户名/密码。
+- 令牌工具在容器内直接可用（`docker compose exec status-api python token_tool.py ...`）；本机裸跑自动读仓库 `.env`。`/api/auth/tokens` 是唯一签发入口：CLI 用服务令牌可签 bootstrap/invite/login/reset；管理员会话不能签 bootstrap，邮箱开启时后台会话不能签 reset（CLI reset 是服务器级破窗）。
+- 管理员邮箱提醒不是定时邮件/前端 localStorage：后端 `/api/auth/me` 用用户字段 `lastEmailReminderAt`（epoch 秒）判断满 3600 秒才置 `emailReminderDue=true`，前端首次进入+每分钟静默刷新并弹窗；验证成功清零。新 Schema 字段是 float，不要写 ISO 字符串。
+- 邮件模板：`mail_templates._shell` 的 `%`-格式化正文时，样式表用 `_style_sheet()` 在格式化后通过占位符替换插入——CSS 里的 `100%` 不要直接塞进被 `%` 格式化的字符串。
+- 邮件统一 `multipart/alternative`（纯文本 + HTML）。事件通知只发给已激活且 `emailVerified` 的账号。后台预览 `POST /api/settings/email-preview` 不保存、不发送。
+- `resolve_smtp()` 修复：默认设置里的 `smtpPort=465` 不再盖掉环境变量 `SMTP_PORT`；只有后台确实保存了 SMTP 主机/账号时才采用后台端口/加密方式（本地 TLS SMTP 桩实测发现）。
+- `save_settings()` 对 `notify.smtpPass` 为 `MASKED`、`None` 或空串时保留原密码，前端加载不再把掩码写回。
+- 本机原生部署的 QA 注意：PowerShell 脚本参数不能命名 `-Db`（与 `-Debug` 前缀冲突）；这是 `watchpost-local` 运行时脚本的坑，不在仓库生产代码中。
 
 ## 10. 已知限制
 

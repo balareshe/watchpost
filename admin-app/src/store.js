@@ -5,7 +5,14 @@ import { reactive } from "vue";
 import { get, post } from "./api";
 
 export const session = reactive({
+  id: "",
+  username: "",
+  name: "",
   email: "",
+  emailVerified: false,
+  emailServiceEnabled: false,
+  emailVerificationRequired: false,
+  emailReminderDue: false,
   role: "",
   ready: false,
   authed: false
@@ -17,34 +24,53 @@ export const ROLE_LABEL = {
   viewer: "只读"
 };
 
-export async function loadSession() {
+function applyMe(me) {
+  session.id = me.id || "";
+  session.username = me.username || "";
+  session.name = me.name || "";
+  session.email = me.email || "";
+  session.emailVerified = !!me.emailVerified;
+  session.emailServiceEnabled = !!me.emailServiceEnabled;
+  session.emailVerificationRequired = !!me.emailVerificationRequired;
+  session.emailReminderDue = !!me.emailReminderDue;
+  session.role = me.role || "viewer";
+  session.authed = true;
+}
+
+export function resetSession() {
+  session.id = "";
+  session.username = "";
+  session.name = "";
+  session.email = "";
+  session.emailVerified = false;
+  session.emailServiceEnabled = false;
+  session.emailVerificationRequired = false;
+  session.emailReminderDue = false;
+  session.role = "";
+  session.authed = false;
+}
+
+/** 初次进入 / 登录后拉取身份；静默刷新用于每小时提醒与邮箱验证状态更新。 */
+export async function loadSession(initial = true) {
   try {
     const me = await get("/api/auth/me");
-    session.email = me.email || "";
-    session.role = me.role || "viewer";
-    session.authed = true;
-  } catch {
-    session.authed = false;
+    applyMe(me);
+    return me;
+  } catch (e) {
+    if (e.status === 401) resetSession();
+    return null;
   } finally {
-    session.ready = true;
+    if (initial) session.ready = true;
   }
 }
 
-export async function login(email, code) {
-  const res = await post("/api/auth/verify", { email, code });
-  session.email = res.email || email;
-  session.role = res.role || "viewer";
-  session.authed = true;
-  return res;
-}
+export const refreshSession = () => loadSession(false);
 
 export async function logout() {
   try {
     await post("/api/auth/logout", {});
   } finally {
-    session.authed = false;
-    session.email = "";
-    session.role = "";
+    resetSession();
   }
 }
 
