@@ -28,6 +28,7 @@
 - 安全响应头：HSTS、`X-Content-Type-Options`、`X-Frame-Options`、`CSP frame-ancestors`、`Referrer-Policy`
 - SMTP 密码在设置接口中打码返回；保存时掩码或留空保留原密码
 - 邮件模板全部动态内容做 HTML 转义，不加载外部图片/字体/脚本
+- 系统更新接口仅管理员/服务令牌可访问；必须显式 `confirm:true` 且目标等于刚检查到的远端 40 位 SHA 才启动独立 worker；仅 fast-forward 合并干净工作区、先备份、健康校验失败自动回滚；不执行客户端传入的命令、不 push、不覆盖未跟踪数据/配置
 
 部署者仍需自行确认：
 

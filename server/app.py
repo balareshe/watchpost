@@ -24,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import auth_core as auth
 import mail_templates as mailtmpl
+import updater
 
 DATA = os.environ.get("DATA_FILE", "/data/status-data.json")
 TOKEN = (os.environ.get("ADMIN_TOKEN") or "").strip()
@@ -45,6 +46,19 @@ SMTP_SECURE = (os.environ.get("SMTP_SECURE") or "1") != "0"
 SESSION_TTL = 7 * 86400
 SESSIONS_FILE = os.path.join(os.path.dirname(DATA), "sessions.json")
 SITE_URL = (os.environ.get("SITE_URL") or os.environ.get("PUBLIC_URL") or "https://status.example.com").rstrip("/")
+
+
+def _runtime_dir():
+    """本机原生部署的运行时目录（用于读取自动更新任务状态/脚本）；容器内通常为空。"""
+    configured = (os.environ.get("WATCHPOST_RUNTIME_DIR") or "").strip()
+    if configured and os.path.isdir(configured):
+        return configured
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    sibling = os.path.join(os.path.dirname(repo), "watchpost-local")
+    return sibling if os.path.isdir(sibling) else ""
+
+
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _env_int(name, default):
@@ -1160,6 +1174,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, payload)
         if parts == ["api", "health"]:
             return self._send(200, {"ok": True, "version": APP_VERSION})
+        if parts == ["api", "system", "update"]:
+            if not self._authorized("admin"):
+                return self._deny("admin")
+            refresh = "refresh=1" in (self.path or "")
+            try:
+                payload = updater.check_updates(REPO_DIR, _runtime_dir(), refresh=refresh)
+            except Exception as exc:
+                payload = {"ok": False, "status": "error", "error": "检查更新失败：%s" % str(exc)[:200],
+                           "applySupported": False, "job": updater.read_job(_runtime_dir()), "project": updater.PROJECT_INFO}
+            return self._send(200, payload)
         if len(parts) == 2 and parts[0] == "api" and parts[1] in COLLECTIONS:
             if parts[1] == "users":
                 if not self._authorized("admin"):
@@ -1619,6 +1643,32 @@ class Handler(BaseHTTPRequestHandler):
                 snapshot = dict(user)
             print("[auth] 邮箱验证成功 user=%s" % snapshot["username"], flush=True)
             return self._send(200, {"ok": True, "user": me_payload(snapshot, True, False)})
+
+        # ---- 系统更新：仅管理员显式确认后启动独立更新进程（仅 git 原生部署可自动应用） ----
+        if parts == ["api", "system", "update", "apply"]:
+            if not self._authorized("admin"):
+                return self._deny("admin")
+            body = raw_body or {}
+            if body.get("confirm") is not True:
+                return self._send(400, {"error": "请先确认要自动更新（confirm=true）"})
+            runtime_dir = _runtime_dir()
+            try:
+                status = updater.check_updates(REPO_DIR, runtime_dir, refresh=True)
+                wanted = str(body.get("target") or "").strip().lower()
+                remote_sha = (status.get("remote") or {}).get("sha") or ""
+                if wanted and wanted != remote_sha:
+                    return self._send(409, {"error": "远端版本在确认后已变化，请重新检查更新后再确认。"})
+                if not status.get("updateAvailable"):
+                    return self._send(409, {"error": status.get("error") or "当前已是最新版本，无需更新。"})
+                job = updater.start_update(REPO_DIR, runtime_dir, status)
+            except RuntimeError as exc:
+                return self._send(409, {"error": str(exc)})
+            except Exception as exc:
+                return self._send(500, {"error": "启动更新失败：%s" % str(exc)[:200]})
+            print("[update] job=%s from=%s target=%s by=%s" % (
+                job.get("jobId"), (job.get("fromCommit") or "")[:7], (job.get("targetCommit") or "")[:7],
+                (self._user() or {}).get("username")), flush=True)
+            return self._send(202, {"ok": True, "job": job, "message": "已确认，自动更新任务已启动"})
 
         # ---- 令牌签发：CLI 用服务令牌；管理员也可在用户页为成员签发 ----
         if parts == ["api", "auth", "tokens"]:

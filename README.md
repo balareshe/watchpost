@@ -2,6 +2,8 @@
 
 > 一个自包含的状态页（源代码开放，非商业许可）：探针、事件工单、公告、维护窗口、邮件通知、管理后台，一条 `docker compose up -d` 跑起来。
 >
+> **v0.5.0 系统更新**：后台侧栏底部固定新增「系统更新」（仅管理员）。页面展示作者/仓库所有人、AI 辅助制作声明与仓库/作者博客链接；自动检测 GitHub `main` 更新并提示，管理员确认后自动备份→快进合并→重启→健康校验，失败自动回滚（Windows 原生 git 部署；Docker 镜像部署检测后提示手动 `docker compose pull && docker compose up -d`）。详见 [系统更新](docs/UPDATE.md)。
+>
 > **v0.4.0 令牌 App 绑定**：每次登录改为「用户名 + 密码 + 已绑定令牌 App 的 6 位 TOTP 动态码」。首次/重置时用令牌工具或管理员生成一次性 5 位**绑定邀请码**，在后台扫码把 Google Authenticator、Microsoft Authenticator、1Password 等标准令牌 App 绑定到账号；动态码每 30 秒本地生成、一次一用防重放，服务器不再签发日常登录令牌。详见 [docs/AUTH.md](docs/AUTH.md)。
 >
 > **v0.3.0 判定规则升级**：探测分为正常 / 慢响应 / 降级 / 不可用；自动工单分「重大 / 严重 / 一般」。不可用先开严重工单，持续达到 `CRITICAL_MIN_SEC` 才升级重大并补发一次升级通知；可连通但硬条件失败单独按降级处理；恢复带连续成功迟滞；慢响应不再阻塞高优先级工单；自定义节点也参与可用性告警。详见 [判定分类与触发条件](docs/RULES.md)。
@@ -14,6 +16,7 @@
 |---|---|
 | 本文件 | 第一次跑起来：快速开始、认证流程、配置项、上线检查 |
 | [docs/AUTH.md](docs/AUTH.md) | v0.4 令牌 App TOTP 扫码绑定、邀请码、登录防重放、邮箱验证/重置、API 与旧数据迁移 |
+| [docs/UPDATE.md](docs/UPDATE.md) | v0.5 系统更新页、更新检测、确认自动更新 worker、备份/回滚与容器手动升级边界 |
 | [docs/RULES.md](docs/RULES.md) | 健康分类（正常/慢响应/降级/不可用）、严重级别、触发/升级/恢复条件与调参 |
 | [docs/USAGE.md](docs/USAGE.md) | **日常使用**：后台每个页面怎么用、前台看什么、备份升级 |
 | [HANDOVER.md](HANDOVER.md) | 接手维护：文件地图、部署与回滚、运维命令、踩坑记录 |
@@ -92,6 +95,8 @@ docker compose exec status-api python token_tool.py bootstrap
 ├── server/auth_core.py    密码策略、scrypt、5 位绑定邀请摘要、RFC6238 TOTP 原语
 ├── server/mail_templates.py  响应式 HTML + 纯文本邮件模板
 ├── server/token_tool.py   本机绑定邀请工具（bootstrap/invite/reset；login 已弃用）
+├── server/updater.py      更新检测（GitHub main vs 本地 git）、任务状态与启动
+├── server/update_worker.py 独立自动更新 worker：备份/快进/重启/健康校验/回滚
 ├── server/watch.py        自动化工单 + 通知 + RSS
 ├── collector/collect.py   Gatus → status.json
 ├── web/                   状态页与后台构建产物

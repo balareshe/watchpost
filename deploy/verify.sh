@@ -35,6 +35,10 @@ check "匿名建事件" 401 "$anon_post"
 anon_token=$(curl -sk -o /dev/null -w '%{http_code}' -X POST --resolve "$DOMAIN:443:127.0.0.1" \
   "https://$DOMAIN/api/auth/tokens" -H 'Content-Type: application/json' -d '{"purpose":"login","username":"admin"}')
 check "匿名签发令牌" 401 "$anon_token"
+check "匿名读系统更新" 401 "$(code /api/system/update)"
+apply_anon=$(curl -sk -o /dev/null -w '%{http_code}' -X POST --resolve "$DOMAIN:443:127.0.0.1" \
+  "https://$DOMAIN/api/system/update/apply" -H 'Content-Type: application/json' -d '{"confirm":true}')
+check "匿名触发自动更新" 401 "$apply_anon"
 legacy_login=$(curl -sk -o /dev/null -w '%{http_code}' -X POST --resolve "$DOMAIN:443:127.0.0.1" \
   "https://$DOMAIN/api/auth/request-code" -H 'Content-Type: application/json' -d '{"email":"x@example.com"}')
 check "旧邮箱验证码登录已下线" 410 "$legacy_login"

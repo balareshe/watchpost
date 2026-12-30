@@ -1,5 +1,7 @@
 # Watchpost 交接文档
 
+> **v0.5.0 系统更新**：管理员侧栏底部固定「系统更新」页（作者信息/AI 辅助声明/仓库与博客链接/更新检测/确认后自动更新）。检测比较本地 git HEAD 与 GitHub main；确认后独立 worker 备份、fetch/ff-only merge、重启运行时并健康校验，失败回滚。自动应用仅 Windows 原生 git 部署；Docker 只检测并给出 `docker compose pull && docker compose up -d`。详见 [docs/UPDATE.md](docs/UPDATE.md)。
+>
 > **v0.4.0 认证变更**：日常登录第二因素改为绑定在成员手机令牌 App 上的标准 TOTP（Google/Microsoft Authenticator、1Password 等，6 位/SHA1/30 秒），扫码绑定、一次一用防重放；服务器不再签发登录令牌，5 位随机码只作一次性绑定/重置邀请。详见 [docs/AUTH.md](docs/AUTH.md)。
 >
 > **v0.2.0 重要变更**：后台认证已重建为「令牌 + 密码」双因素，新增首次绑定、成员激活、强制邮箱验证、密码重置和响应式 HTML 邮件模板。接手请先读 [docs/AUTH.md](docs/AUTH.md)；下文第 25–27 条关于旧安装向导与 v0.2/v0.3 服务器签发登录令牌的记录仅作历史参考，相关接口与向导已移除。
@@ -47,6 +49,10 @@
 | `server/health_rules.py` | watcher/collector 共用的探测四分类、连续段、恢复迟滞、事件级别（v0.3.0） | 所有告警判定与日历历史级别 |
 | `server/mail_templates.py` | 响应式 HTML + 纯文本邮件模板（验证码/重置/事件/测试） | 所有外发邮件外观与转义 |
 | `server/token_tool.py` | 本机绑定邀请工具 CLI（bootstrap/invite/reset/status；login 已弃用只提示），已 COPY 进镜像 `/app/` | 令牌 App 首绑与找回 |
+| `server/updater.py` | 更新检测（GitHub API/回退 ls-remote）、30s 缓存、本机领先判断、任务状态读取、启动独立 worker | 系统更新页/API |
+| `server/update_worker.py` | 自动更新 worker：备份→fetch→ff-only merge→重启运行时→健康校验→失败 reset --hard 回滚 | 自动应用 |
+| `docs/UPDATE.md` | v0.5 系统更新入口/API/worker 阶段/备份回滚/边界/测试 | 系统更新维护 |
+| `tests/test_updater.py` | 检测逻辑单测 + Windows 临时 git/裸远端/假健康服务真 worker 成功/回滚/远端推进集成测试 | CI backend |
 | `tests/test_auth_core.py` | 认证原语、密码边界、邀请摘要、RFC6238 TOTP 向量/窗口/重放、otpauth URI、模板转义/响应式单测 | CI backend |
 | `tests/test_health_rules.py` / `tests/test_watch_rules.py` | 分类/级别/collector SQLite 集成、假后端驱动真实 watcher.tick 状态机 | CI backend |
 | `server/watch.py` | 后台任务：四分类→重试/降级/慢记录→开单与同单升级、升级通知、迟滞恢复、RSS、自定义节点探测 | 自动化行为 |
@@ -301,6 +307,20 @@ sh deploy/verify.sh <域名>                         # 分组逐项验收
 - token_tool.py 更新为绑定邀请工具：bootstrap/invite/reset/status；保留 login 子命令只为打印弃用提示返回2；输出「绑定邀请码（5位）」并指导扫码+动态码。compose 移除 LOGIN_TOKEN_TTL，新增 MFA_ENROLL_TTL/MFA_ISSUER；.env.example/native start脚本同步。verify.sh 旧的 v0.2 策略检查仍能通过（tokenDigits5/password）；发布后建议扩展检查 mfa digits6。
 - 测试：test_auth_core.py 原 TokenTests 第一个测试改 invite；新增 test_login_purpose_removed；TotpTests 5项含 RFC 8位/默认6位、密钥生成/格式化/otpauth URI、±窗口/重放/下步成功/错误码。全仓 unittest 45 项全绿（v0.3 39 + 新增 TOTP/邀请用途/流程测试 6）。
 - 本机 v0.3→v0.4 升级需一次 CLI reset admin 后真实浏览器扫码绑定+登录验证；自动化测试用 auth_core.totp_at 模拟令牌 App 当前/下一步动态码。测试完应恢复 admin 到未绑定 mfa 状态或明确留出可绑定路径，不能把只存在测试脚本里的 secret 留在正式绑定。最终交付让用户自己扫码。
+
+### v0.5.0 系统更新（2026-12-30）
+
+- 新路由 `/api/system/update` GET（管理员）返回本地 git/远端 GitHub main/是否可更新/任务状态/项目作者信息；POST `/api/system/update/apply {confirm:true,target:sha}` 才启动。Caddy 必须白名单 `/api/system/*`（已同时加入仓库模板与本机运行时 Caddyfile），否则会落到 Gatus。Dockerfile 已 COPY updater.py/update_worker.py。
+- updater.check_updates：GitHub API commits/main（失败回退只读 git ls-remote），30s缓存，refresh=1强制；远端==本地 up_to_date；本地 ahead（远端是HEAD祖先）local_ahead 不提示更新不降级；其它 update_available。工作区已跟踪文件 dirty 时 applySupported=false。Docker/非Windows runtime_mode→manual，仅提示 docker compose pull/up。`WATCHPOST_UPDATE_REPO` 可覆盖 slug（默认 balareshe/watchpost）；项目信息常量 PROJECT_INFO（作者/owner balareshe（摆烂人生），repo https://github.com/balareshe/watchpost，blog https://blog.umrc.cn）。
+- start_update校验最新/原生/干净/无活动job(15min stale保护)/target40hex，先 write_job queued 到 `<runtime>/run/update-state.json`，再 Popen(sys.executable -u server/update_worker.py --repo/--runtime/--state/--target/--from/--target-version)。Windows creationflags DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP|CREATE_NO_WINDOW，stdio DEVNULL，独立于status-api存活。本机 start-watchpost.ps1 设置 `$env:WATCHPOST_RUNTIME_DIR=$Runtime`，repo sibling watchpost-local fallback。
+- update_worker独立进程：步骤 phases preparing(备份 runtime/data/status-data.json必需、sessions.json、config/Caddyfile、config/gatus/config.yaml、repo/.env可选 + MANIFEST.json到 runtime/update-backups/<时间>-<job尾6>)→fetching(HEAD仍=from、tracked status干净、git fetch origin main、origin/main==target)→merging(merge-base --is-ancestor old target、git merge --ff-only target、HEAD==target、读VERSION)→restarting(pwsh -File runtime/scripts/stop-watchpost.ps1，睡1s，start-watchpost.ps1)→verifying(无代理urllib轮询 --health-url 默认 http://127.0.0.1:8099/api/health，ok且version==新VERSION，默认50s，可 --health-timeout / WATCHPOST_UPDATE_HEALTH_URL)→success写newVersion/newCommit/finishedAt。状态原子写，steps保留30，日志 runtime/logs/update.log。
+- 失败：尚未merge→phase error不改代码不重启。已merge→rolling_back→尽量stop→git reset --hard old→start→health旧fromVersion→成功 rolled_back, rolledBack=true（保留error原错）；回滚也失败 error, rolledBack=false。注意 worker 自己不在 pids.json，stop脚本不会杀它；旧status-api父进程被杀后worker继续。worker文件在repo内但已加载内存，git merge替换磁盘文件无碍。
+- 前端 admin-app：新增 updateStore.js reactive updateState/checkUpdate(refresh,silent)/resetUpdateState；router.js 加 /update name update component SystemUpdate.vue adminOnly；App.vue ALLOWED.update=["admin"]，watch(session.authed,role) + 60s poller 静默check，侧栏在 nav 之后插 `.side-pin`（flex:0 0 auto 固定底部，不随 nav滚动），按钮「系统更新」+ updateAvailable 时 `.update-pill`「有新版本」；仅 role admin显示。版本显示优先 updateState.data.current.version；logout/expired reset更新状态。style.css 添加 side-pin/update-pill及移动端样式。
+- 新视图 SystemUpdate.vue：当前版本hero/状态badge/last checked/重新检查；available卡显示 remote版本/提交/作者/时间/message + 确认提示；canApply且applySupported才显示「确认自动更新」主按钮→ modal二次确认→POST apply→202 job写入 updateState.data.job→startFast 每1.5s静默checkUpdate(false,true)（重启断线时保留旧data、显示pollHint重试；终态停止并refresh=true同步新版本）；latest卡绿；local_ahead卡蓝；job卡显示阶段标签/进度条/steps时间线；success显示「刷新页面以使用新版本」；rolled_back/error提示与重新检查。作者卡(头像“摆”、作者/所有人链接)、链接卡(GitHub仓库/博客)、声明卡(AI辅助制作/非商业许可/自动更新须知/容器手动升级)，响应式<760px单列。二次确认modal展示 from→to、备份/重启/回滚/不push不改业务数据。
+- 作者/声明按用户要求：仓库作者=仓库所有人=balareshe（摆烂人生），链接 GitHub；博客 https://blog.umrc.cn；明确 AI 辅助制作声明。UI 所有外部链接 target blank rel noopener noreferrer。
+- 测试 tests/test_updater.py 新增10项（总55）：检测缓存/up-to-date/update available/remote error/local ahead不降级/manual guard/info；Windows skipUnless nt+pwsh 三项真 worker 集成（临时 git repo + bare remote + ThreadingHTTPServer假health）：成功fast-forward、broken新版本回滚rolled_back、远端又推进拒绝不改HEAD。worker测试用 fake runtime scripts只记录events，不接触真实部署。CI ubuntu会skip Windows集成，本地Windows全跑。
+- 注意：本机真实自动更新端到端不可能在没有新远端提交时自然发生；用测试frozen repo验证核心worker。真实本机页面验收只显示最新/本地领先等实际状态，发现新版本的视觉与确认弹窗可用CDP拦截受控状态验证，不修改真实git或服务。未来真正发新版本时：本地当前提交=v0.5.0，推新commit后页面应提示，确认后worker自动更新；但更新到新版本运行后本文件也在新版本内。
+- 版本VERSION/server.VERSION/admin package+lock 0.5.0，.env.example WATCHPOST_VERSION=0.5.0，本地.env同步；CI py_compile加入updater/update_worker。发布后需git push main/tag v0.5.0（注意网络/系统代理状态变化，曾代理7890关闭、ProxyEnable0后直连成功）。
 
 ## 10. 已知限制
 

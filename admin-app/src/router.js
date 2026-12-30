@@ -10,6 +10,7 @@ import Users from "./views/Users.vue";
 import Settings from "./views/Settings.vue";
 import SiteSettings from "./views/SiteSettings.vue";
 import Notifications from "./views/Notifications.vue";
+import SystemUpdate from "./views/SystemUpdate.vue";
 
 const routes = [
   { path: "/", name: "dash", component: Dashboard, meta: { title: "概览" } },
@@ -23,6 +24,7 @@ const routes = [
   { path: "/site", name: "site", component: SiteSettings, meta: { title: "系统设置", adminOnly: true } },
   { path: "/notifications", name: "notifications", component: Notifications, meta: { title: "通知", adminOnly: true } },
   { path: "/settings", name: "settings", component: Settings, meta: { title: "设置" } },
+  { path: "/update", name: "update", component: SystemUpdate, meta: { title: "系统更新", adminOnly: true } },
   { path: "/:pathMatch(.*)*", redirect: "/" }
 ];
 

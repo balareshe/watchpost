@@ -9,6 +9,7 @@ import Bind from "./views/Bind.vue";
 import ForgotPassword from "./views/ForgotPassword.vue";
 import EmailRequired from "./views/EmailRequired.vue";
 import EmailVerifyForm from "./components/EmailVerifyForm.vue";
+import { updateState, checkUpdate, resetUpdateState } from "./updateStore";
 
 const router = useRouter();
 const route = useRoute();
@@ -33,7 +34,8 @@ const ALLOWED = {
   users: ["admin"],
   site: ["admin"],
   notifications: ["admin"],
-  settings: ["admin", "maintainer", "viewer"]
+  settings: ["admin", "maintainer", "viewer"],
+  update: ["admin"]
 };
 
 const NAV = [
@@ -91,6 +93,7 @@ onMounted(async () => {
   get("/api/health").then((h) => { version.value = h.version || ""; }).catch(() => {});
   window.addEventListener("auth:expired", () => {
     resetSession();
+    resetUpdateState();
     reminderOpen.value = false;
     authMode.value = "login";
   });
@@ -100,11 +103,20 @@ onMounted(async () => {
     if (session.authed) {
       await refreshSession();
       if (session.emailReminderDue && !session.emailVerificationRequired) reminderOpen.value = true;
+      if (session.authed && session.role === "admin") checkUpdate(false, true);
     }
   }, 60000);
 });
 
 onBeforeUnmount(() => poller && clearInterval(poller));
+
+watch(
+  () => [session.authed, session.role],
+  () => {
+    if (session.authed && session.role === "admin") checkUpdate(false, true);
+    if (!session.authed) resetUpdateState();
+  }
+);
 
 watch(
   () => [route.name, session.role, session.authed, session.emailVerificationRequired],
@@ -127,6 +139,7 @@ function go(name) {
 
 async function doLogout() {
   await logout();
+  resetUpdateState();
   reminderOpen.value = false;
   authNotice.value = "";
   authMode.value = "login";
@@ -181,6 +194,19 @@ async function onReminderVerified() {
           >{{ item.label }}</button>
         </nav>
 
+        <!-- 系统更新入口固定在侧栏底部（仅管理员），不随上方导航滚动 -->
+        <div v-if="session.role === 'admin'" class="side-pin">
+          <button
+            type="button"
+            class="side-pin-btn"
+            :class="{ on: route.name === 'update' }"
+            @click="go('update')"
+          >
+            <span>系统更新</span>
+            <span v-if="updateState.data && updateState.data.updateAvailable" class="update-pill">有新版本</span>
+          </button>
+        </div>
+
         <div class="side-foot">
           <div class="side-user">
             {{ session.username }}
@@ -188,7 +214,7 @@ async function onReminderVerified() {
           </div>
           <button class="link" @click="doLogout">退出登录</button>
           <a href="/" target="_blank" rel="noopener">查看站点 ›</a>
-          <span class="ver">v{{ version }}</span>
+          <span class="ver">v{{ (updateState.data && updateState.data.current && updateState.data.current.version) || version }}</span>
         </div>
       </aside>
 
