@@ -6,6 +6,7 @@
   --line: #e9ecef;
   --up: #22c55e;
   --warn: #f59e0b;
+  --major: #f97316;
   --down: #ef4444;
   --none: #e9ecef;
 }
@@ -81,6 +82,7 @@ h1.bad { color: var(--down); }
 }
 .dot.up { background: var(--up); }
 .dot.warn { background: var(--warn); }
+.dot.major { background: var(--major); }
 .dot.down { background: var(--down); }
 .dot.none { background: var(--none); }
 .dot.up::after {
@@ -270,6 +272,7 @@ h1.bad { color: var(--down); }
 .cal-cell span { opacity: .92; }
 .cal-cell.up { background: var(--up); }
 .cal-cell.warn { background: var(--warn); }
+.cal-cell.major { background: var(--major); }
 .cal-cell.down { background: var(--down); }
 .cal-cell.none { background: var(--none); color: var(--ink-3); }
 .cal-cell.empty { background: transparent; }
@@ -292,6 +295,7 @@ h1.bad { color: var(--down); }
 }
 .lg.up { background: var(--up); }
 .lg.warn { background: var(--warn); }
+.lg.major { background: var(--major); }
 .lg.down { background: var(--down); }
 .lg.none { background: var(--none); }
 
@@ -514,6 +518,7 @@ h1.bad { color: var(--down); }
   background: #f59e0b; flex: 0 0 auto;
 }
 .cal-pop-inc.bad i { background: var(--down); }
+.cal-pop-inc.major i { background: var(--major); }
 .cal-pop-inc span { color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .cal-pop-more { font-size: 10.5px; color: var(--ink-3); margin-top: 3px; }
 
@@ -545,12 +550,14 @@ h1.bad { color: var(--down); }
   border: 1px solid transparent;
 }
 .sev-tag.down { color: #b42318; background: #fef3f2; border-color: #fecdca; }
+.sev-tag.major { color: #c2410c; background: #fff7ed; border-color: #fdba74; }
 .sev-tag.warn { color: #b45309; background: #fff7ed; border-color: #f5c48a; }
 .sev-tag.maint { color: #1d4ed8; background: #eff6ff; border-color: #bfdbfe; }
 .sev-tag.info { color: #4b5563; background: #f3f4f6; border-color: #e5e7eb; }
 
 .inc.maint .inc-dot { background: #3b82f6; }
 .inc.info .inc-dot { background: #9ca3af; }
+.inc.major .inc-dot { background: var(--major); }
 .cal-pop-inc.maint i { background: #3b82f6; }
 
 /* 慢响应延迟数字 */
@@ -622,4 +629,3 @@ h1.bad { color: var(--down); }
   .ann-title2 { font-size: 17px; }
   .ann-body2 { font-size: 13px; }
 }
-

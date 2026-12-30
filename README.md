@@ -2,7 +2,9 @@
 
 > 一个自包含的状态页（源代码开放，非商业许可）：探针、事件工单、公告、维护窗口、邮件通知、管理后台，一条 `docker compose up -d` 跑起来。
 >
-> **v0.2.0 认证重建**：后台改为「5 位一次性令牌 + 密码」双因素登录；成员首次绑定、强密码策略、邮箱验证与密码重置、每小时管理员提醒、响应式 HTML 邮件模板均已上线，详见 [认证与安全设计](docs/AUTH.md)。
+> **v0.3.0 判定规则升级**：探测分为正常 / 慢响应 / 降级 / 不可用；自动工单分「重大 / 严重 / 一般」。不可用先开严重工单，持续达到 `CRITICAL_MIN_SEC` 才升级重大并补发一次升级通知；可连通但硬条件失败单独按降级处理；恢复带连续成功迟滞；慢响应不再阻塞高优先级工单；自定义节点也参与可用性告警。详见 [判定分类与触发条件](docs/RULES.md)。
+>
+> **v0.2.0 认证重建**（保留）：后台为「5 位一次性令牌 + 密码」双因素登录；成员首次绑定、强密码策略、邮箱验证与密码重置、每小时管理员提醒、响应式 HTML 邮件模板均已上线，详见 [认证与安全设计](docs/AUTH.md)。
 
 ## 文档导航
 
@@ -10,6 +12,7 @@
 |---|---|
 | 本文件 | 第一次跑起来：快速开始、认证流程、配置项、上线检查 |
 | [docs/AUTH.md](docs/AUTH.md) | 令牌工具、登录/绑定/邮箱验证/重置密码全流程、API、安全与旧数据迁移 |
+| [docs/RULES.md](docs/RULES.md) | 健康分类（正常/慢响应/降级/不可用）、严重级别、触发/升级/恢复条件与调参 |
 | [docs/USAGE.md](docs/USAGE.md) | **日常使用**：后台每个页面怎么用、前台看什么、备份升级 |
 | [HANDOVER.md](HANDOVER.md) | 接手维护：文件地图、部署与回滚、运维命令、踩坑记录 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 想改架构：每个选择的理由、付出的代价、什么时候该换（认证章节以 AUTH 为准） |
@@ -86,6 +89,7 @@ docker compose exec status-api python token_tool.py login <用户名>
 ├── caddy/Caddyfile        域名、反代、安全头
 ├── config/gatus/          探针配置（节点名称、URL、间隔）
 ├── server/app.py          API 服务 + 认证会话/邮箱验证/用户管理
+├── server/health_rules.py watcher/collector 共用的探测分类、连续段与事件级别规则
 ├── server/auth_core.py    密码策略、scrypt、5 位令牌摘要原语
 ├── server/mail_templates.py  响应式 HTML + 纯文本邮件模板
 ├── server/token_tool.py   本机令牌工具（bootstrap/login/invite/reset）
@@ -128,6 +132,8 @@ python -m unittest discover -s tests       # 认证/邮件模板单元测试（�
 | `ADMIN_EMAILS` | 已废弃：仅兼容迁移旧部署时播种待绑定管理员，不再赋予登录权限 |
 | `RETRY_TIMES` / `RETRY_GAP_SEC` | 失败重试次数与间隔，全失败才升红开单 |
 | `FAIL_THRESHOLD` | 连续失败多少次才进入「重试 → 开单」流程，默认 1 |
+| `DEGRADED_THRESHOLD` | 可连通但硬条件失败连续多少次开「严重」降级工单，默认 2 |
+| `CRITICAL_MIN_SEC` | 不可用持续多少秒从「严重」升「重大」，默认 90；watcher 与 collector 共用 |
 | `SLOW_MS` / `SLOW_STREAK` | 慢响应阈值与连续次数 |
 | `RECOVER_THRESHOLD` | 连续成功多少次判定恢复 |
 
@@ -144,7 +150,7 @@ python -m unittest discover -s tests       # 认证/邮件模板单元测试（�
 sh deploy/verify.sh 你的域名
 ```
 
-会检查：页面可达、敏感路径 404、匿名管理接口 401、安全头齐全、容器在跑、`.env` 权限、旧开发回显模式已不存在等。更完整的认证验收步骤见 [docs/AUTH.md](docs/AUTH.md)。
+会检查：页面可达、敏感路径 404、匿名管理/令牌签发接口 401、旧邮箱验证码登录已返回 410、v0.2 认证策略字段、安全头、容器、`.env` 权限与 `ADMIN_TOKEN` 非默认值。判定规则/告警验收见 [docs/RULES.md](docs/RULES.md)。
 
 ## 安全说明（v0.2）
 

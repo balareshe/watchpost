@@ -326,6 +326,12 @@ watch(() => route.params.id, load);
   border-color: #fecdca;
 }
 
+.sev-tag.major {
+  color: #c2410c;
+  background: #fff7ed;
+  border-color: #fdba74;
+}
+
 .sev-tag.warn {
   color: #b45309;
   background: #fff7ed;

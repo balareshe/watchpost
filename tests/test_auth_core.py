@@ -7,6 +7,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server"))
 import auth_core as auth  # noqa: E402
 import mail_templates as mailtmpl  # noqa: E402
+import app as watchpost_app  # noqa: E402
 
 
 GOOD_PW = "Root-Admin-Pass-2026!AbCdEfGhIjKlMnOpQrStUvWx0123456789"
@@ -139,10 +140,33 @@ class MailTemplateTests(unittest.TestCase):
                                               "已恢复", "2026-12-30 12:30", "https://localhost/i", resolved=True)
         self.assertIn("服务恢复通知", html)
         self.assertIn("已恢复", text)
+        html, text = mailtmpl.incident_email("站点状态", "主站 无法访问", "不可用状态已持续约 2 分钟，升级为重大。",
+                                              "主站", "不可用", "critical", "排查中", "2026-12-30 12:32",
+                                              "https://localhost/i", escalated=True)
+        self.assertIn("服务异常升级", html)
+        self.assertIn("升级为重大", html)
+        self.assertIn("服务异常升级", text)
         html, text = mailtmpl.test_email("站点状态", "2026-12-30 12:00", "https://localhost/admin/")
         self.assertIn("邮件通道测试成功", html)
         self.assertIn("打开管理后台", html)
         self.assertIn("Watchpost 哨塔", text)
+
+    def test_escalation_notification_rendering(self):
+        incident = {"id": "inc-escalate", "title": "主站 无法访问", "severity": "critical",
+                    "status": "investigating", "affected": ["主站"], "summary": "持续不可用。"}
+        subject, plain, html = watchpost_app.render_incident_mail(
+            "站点状态", incident, "escalated", "[{site}] {title}", "{site} 检测到异常：{title}\n\n{summary}\n\n查看详情：{url}")
+        self.assertTrue(subject.startswith("[升级为重大] "))
+        self.assertIn("主站 无法访问", subject)
+        self.assertIn("服务异常升级", html)
+        self.assertIn("升级为重大", html)
+        self.assertIn("服务异常升级", plain)
+        self.assertIn("inc-escalate", plain)
+        # 创建/恢复原有行为不受影响
+        subject_new, _, html_new = watchpost_app.render_incident_mail(
+            "站点状态", dict(incident, severity="major"), "new", "[{site}] {title}", "{summary}")
+        self.assertFalse(subject_new.startswith("[升级为重大]"))
+        self.assertIn("服务异常通知", html_new)
 
 
 if __name__ == "__main__":

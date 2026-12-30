@@ -37,10 +37,31 @@
   var SEVERITY_LABEL = { critical: "重大", major: "严重", minor: "一般", info: "提示", maintenance: "维护", down: "重大", warn: "一般" };
 
   function severityClass(sev) {
-    if (sev === "critical" || sev === "major" || sev === "down") return "down";
+    if (sev === "critical" || sev === "down") return "down";
+    if (sev === "major") return "major";
     if (sev === "maintenance") return "maint";
     if (sev === "info") return "info";
     return "warn";
+  }
+
+  // 与服务端 health_rules.classify_probe 对齐：可连通但只失败非可用性条件 → 降级(major)。
+  var AVAILABILITY_CONDITIONS = { STATUS: 1, CONNECTED: 1, DNS_RCODE: 1 };
+  function failedProbeState(result) {
+    if (!result) return "none";
+    if (result.success) return "up";
+    var status = Number(result.status || 0);
+    if (!(status > 0)) return "down";
+    var failed = (result.conditionResults || []).filter(function (c) { return c && !c.success; });
+    if (!failed.length) return "down";
+    for (var i = 0; i < failed.length; i += 1) {
+      var text = String(failed[i].condition || "").toUpperCase();
+      var m;
+      var re = /\[([A-Z][A-Z0-9_]*)\]/g;
+      while ((m = re.exec(text))) {
+        if (AVAILABILITY_CONDITIONS[m[1]]) return "down";
+      }
+    }
+    return "major";
   }
   var selectedDay = null;
 
@@ -143,7 +164,8 @@
       incs.forEach(function (inc) {
         var cls = severityClass(inc.severity);
         if (cls === "down") level = "down";
-        else if ((cls === "warn" || cls === "maint") && level !== "down") level = "warn";
+        else if (cls === "major" && level !== "down") level = "major";
+        else if ((cls === "warn" || cls === "maint") && level !== "down" && level !== "major") level = "warn";
       });
       return level;
     }
@@ -225,15 +247,20 @@
   }
 
   function renderRows(rows, now) {
-    var down = 0, warn = 0;
+    var down = 0, major = 0, warn = 0;
     rows.forEach(function (r) {
       if (r.state === "down") down++;
+      else if (r.state === "major") major++;
       else if (r.state === "warn") warn++;
     });
     if (down) {
       headEl.textContent = "部分服务异常";
       headEl.className = "bad";
       subEl.textContent = down + " 项服务不可用，正在持续探测";
+    } else if (major) {
+      headEl.textContent = "部分服务降级";
+      headEl.className = "";
+      subEl.textContent = major + " 项服务可连通，但未满足服务条件";
     } else if (warn) {
       headEl.textContent = "部分服务响应较慢";
       headEl.className = "";
@@ -353,7 +380,7 @@
       html += '<div class="cal-pop-line">' + s.incs.length + ' 起异常</div>';
       s.incs.slice(0, 3).forEach(function (inc) {
         var names = (inc.endpoints || []).join("、") || "未知";
-        html += '<div class="cal-pop-inc ' + (severityClass(inc.severity) === "down" ? "bad" : (severityClass(inc.severity) === "maint" ? "maint" : "")) + '">' +
+        html += '<div class="cal-pop-inc ' + (severityClass(inc.severity) === "down" ? "bad" : (severityClass(inc.severity) === "major" ? "major" : (severityClass(inc.severity) === "maint" ? "maint" : ""))) + '">' +
           '<i></i><span>' + esc(incTimeRange(inc)) + '</span>' + esc(names) + '</div>';
       });
       if (s.incs.length > 3) {
@@ -404,7 +431,7 @@
       ? s.incs.map(function (inc) {
           var st = new Date(inc.start).toLocaleTimeString("zh-CN", { hour12: false });
           var en = inc.end ? new Date(inc.end).toLocaleTimeString("zh-CN", { hour12: false }) : "进行中";
-          return '<div class="inc ' + inc.severity + '"><i class="inc-dot"></i><div class="inc-main">' +
+          return '<div class="inc ' + severityClass(inc.severity) + '"><i class="inc-dot"></i><div class="inc-main">' +
             '<div class="inc-title">' + esc((inc.endpoints || []).join("、") || "未知服务") + '</div>' +
             '<div class="inc-meta">' + esc(st + " — " + en) + ' · 持续 ' + fmtDuration(inc.durationSec) + '</div>' +
           '</div></div>';
@@ -688,7 +715,7 @@
           resultCache[ep.name] = results;
           return {
             name: ep.name,
-            state: latest ? (latest.success ? "up" : "down") : "none",
+            state: failedProbeState(latest),
             uptime: uptimes[i],
             bars: seriesBars(series[ep.name]) || fallbackBars(results, now),
             latency: latest && latest.duration != null ? Math.round(latest.duration / 1e6) : null

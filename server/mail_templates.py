@@ -300,12 +300,16 @@ def severity_badge(label, key="minor"):
 
 
 def incident_email(site_name, title, message_text, components="—", severity_label="一般异常",
-                   severity_key="minor", status_label="", time_text="", url="", resolved=False):
+                   severity_key="minor", status_label="", time_text="", url="", resolved=False, escalated=False):
     """返回 (html, plain_text)。message_text 是模板替换后的纯文本正文。"""
     p = PALETTE
     site = str(site_name or "Watchpost").strip() or "Watchpost"
-    eyebrow = "服务恢复通知" if resolved else "服务异常通知"
-    tag = "Status · 恢复通知" if resolved else "Status · 异常通知"
+    if resolved:
+        eyebrow, tag = "服务恢复通知", "Status · 恢复通知"
+    elif escalated:
+        eyebrow, tag = "服务异常升级", "Status · 升级为重大"
+    else:
+        eyebrow, tag = "服务异常通知", "Status · 异常通知"
     sev = severity_badge(severity_label, "resolved" if resolved else severity_key)
     rows = [
         ("受影响服务", _e(components or "—")),
@@ -319,7 +323,7 @@ def incident_email(site_name, title, message_text, components="—", severity_la
         % (FONT_SANS, p["ink2"], _multiline(message_text))
     )
     body = (
-        _eyebrow(eyebrow, "ok_fg" if resolved else "ink2") + _title(title) + message_html +
+        _eyebrow(eyebrow, "ok_fg" if resolved else ("bad_fg" if escalated else "ink2")) + _title(title) + message_html +
         _details(rows) + _button(url, "查看事件详情")
     )
     plain_lines = [

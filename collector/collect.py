@@ -18,13 +18,22 @@ import os
 import re
 import sqlite3
 import sys
+from bisect import bisect_left, bisect_right
+
+# 与 watcher 共用同一份健康分类/严重度规则；Docker 内位于 /app/health_rules.py，
+# 源码运行时位于 ../server/health_rules.py。
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for _candidate in (os.path.join(_HERE, "..", "server"), _HERE):
+    if os.path.isdir(_candidate) and _candidate not in sys.path:
+        sys.path.insert(0, _candidate)
+import health_rules as rules  # noqa: E402
 
 DB = sys.argv[1] if len(sys.argv) > 1 else "/data/data.db"
 OUT = sys.argv[2] if len(sys.argv) > 2 else "/out/status.json"
 TZ = dt.timezone(dt.timedelta(hours=8))  # Asia/Shanghai
-# 「重大」的最小持续时间：Gatus 事件只记录状态翻转，单次探测失败也会产生一条
-# UNHEALTHY 事件，持续时间最多等于一个探测间隔。默认 90 秒 ≈ 3 次连续失败，
-# 低于它的按「一般」处理（黄色），避免把已自愈的抖动显示成重大。
+# 不可用持续多久才算「重大 critical」（秒）。短于门槛的不可用与所有可连通但硬条件
+# 失败的降级都是「严重 major」（橙色）；仅满足条件但慢的响应由 watcher 记入 API 工单，
+# 不在 Gatus 失败事件里。默认 90 秒，与 watcher 的自动升级门槛一致。
 CRITICAL_MIN_SEC = int(os.environ.get("CRITICAL_MIN_SEC") or 90)
 
 
@@ -55,7 +64,59 @@ def main():
         for r in con.execute("SELECT endpoint_id, endpoint_name FROM endpoints")
     }
 
-    # ---- 逐端点的状态机，拼出事故窗口 ----
+    # ---- 逐次探测分类（与 watcher 共用 health_rules）：给每个 Gatus UNHEALTHY 事件定性 ----
+    # endpoint_results + endpoint_result_conditions 能区分「不可用」与「可连通但硬条件失败（降级）」。
+    # 结果表受 Gatus 保留条数限制（默认 24h）；更早的事件没有明细时退回到事件类型判断。
+    probe_by_result = {}
+    probe_order = []
+    for r in con.execute(
+        "SELECT r.endpoint_result_id, r.endpoint_id, r.success, r.connected, r.status, r.duration, r.timestamp, "
+        "       c.condition, c.success AS condition_success "
+        "FROM endpoint_results r LEFT JOIN endpoint_result_conditions c "
+        "  ON c.endpoint_result_id = r.endpoint_result_id "
+        "ORDER BY r.endpoint_id, r.timestamp, r.endpoint_result_id, c.endpoint_result_condition_id"
+    ):
+        rid = r["endpoint_result_id"]
+        item = probe_by_result.get(rid)
+        if item is None:
+            item = {
+                "endpoint_id": r["endpoint_id"], "success": bool(r["success"]),
+                "connected": bool(r["connected"]), "status": r["status"] or 0,
+                "duration": r["duration"] or 0, "timestamp": r["timestamp"], "conditions": [],
+            }
+            probe_by_result[rid] = item
+            probe_order.append(rid)
+        if r["condition"] is not None:
+            item["conditions"].append((r["condition"], bool(r["condition_success"])))
+
+    probe_series = {}  # endpoint_id -> ([时间], [分类])
+    for rid in probe_order:
+        item = probe_by_result[rid]
+        try:
+            ts = parse_ts(item["timestamp"])
+        except ValueError:
+            continue
+        cls = rules.classify_probe(item, slow_ms=0)  # 只看失败/成功事件；慢响应软阈值不参与硬条件
+        times, classes = probe_series.setdefault(item["endpoint_id"], ([], []))
+        times.append(ts)
+        classes.append(cls)
+
+    def window_category(eid, start, end):
+        """一段 Gatus 失败窗口内出现过不可用 → unavailable；只有降级 → degraded；无明细 → None。"""
+        entry = probe_series.get(eid)
+        if not entry:
+            return None
+        times, classes = entry
+        lo = bisect_left(times, start - dt.timedelta(seconds=1))
+        hi = bisect_right(times, end) if end is not None else len(times)
+        seen = set(classes[lo:hi])
+        if rules.UNAVAILABLE in seen:
+            return rules.UNAVAILABLE
+        if rules.DEGRADED in seen:
+            return rules.DEGRADED
+        return None
+
+    # ---- 逐端点的状态机，拼出事故窗口（起止来自 Gatus endpoint_events）----
     seq = {}
     for r in con.execute(
         "SELECT endpoint_id, event_type, event_timestamp FROM endpoint_events ORDER BY event_timestamp"
@@ -69,54 +130,49 @@ def main():
     raw = []
     for eid, events in seq.items():
         opened_at = None
-        severity = None
+        fallback_category = None
         for event_type, ts in events:
             is_bad = event_type not in ("HEALTHY", "START")
             if is_bad and opened_at is None:
-                opened_at, severity = ts, ("down" if event_type == "UNHEALTHY" else "warn")
+                opened_at = ts
+                fallback_category = rules.UNAVAILABLE if event_type == "UNHEALTHY" else rules.DEGRADED
             elif not is_bad and opened_at is not None:
-                raw.append(
-                    {
-                        "start": opened_at,
-                        "end": ts,
-                        "severity": severity,
-                        "endpoint": names.get(eid, str(eid)),
-                    }
-                )
-                opened_at = None
-        if opened_at is not None:  # 仍在故障中
-            raw.append(
-                {
-                    "start": opened_at,
-                    "end": None,
-                    "severity": severity,
+                category = window_category(eid, opened_at, ts) or fallback_category
+                raw.append({
+                    "start": opened_at, "end": ts, "category": category,
                     "endpoint": names.get(eid, str(eid)),
-                }
-            )
+                })
+                opened_at = None
+                fallback_category = None
+        if opened_at is not None:  # 仍在故障中
+            category = window_category(eid, opened_at, None) or fallback_category
+            raw.append({
+                "start": opened_at, "end": None, "category": category,
+                "endpoint": names.get(eid, str(eid)),
+            })
 
-    # ---- 时间重叠的事故合并成一条（多组件同时异常只报一条）----
+    # ---- 时间真正重叠的事故合并成一条（多组件同时异常只报一条；首尾相接不算重叠）----
+    # 只要窗口里出现过不可用，合并后按不可用定级；纯降级保持 degraded。
     raw.sort(key=lambda i: i["start"])
     merged = []
     for inc in raw:
         if merged:
             last = merged[-1]
             last_end = last["end"]
-            if last_end is None or inc["start"] <= last_end:
+            if last_end is None or inc["start"] < last_end:
                 if last["end"] is not None:
                     if inc["end"] is None or inc["end"] > last["end"]:
                         last["end"] = inc["end"]
-                if inc["severity"] == "down":
-                    last["severity"] = "down"
+                if inc["category"] == rules.UNAVAILABLE:
+                    last["category"] = rules.UNAVAILABLE
+                elif last["category"] != rules.UNAVAILABLE and inc["category"] == rules.DEGRADED:
+                    last["category"] = rules.DEGRADED
                 last["endpoints"].add(inc["endpoint"])
                 continue
-        merged.append(
-            {
-                "start": inc["start"],
-                "end": inc["end"],
-                "severity": inc["severity"],
-                "endpoints": {inc["endpoint"]},
-            }
-        )
+        merged.append({
+            "start": inc["start"], "end": inc["end"], "category": inc["category"],
+            "endpoints": {inc["endpoint"]},
+        })
 
     # ---- 每日可用率（来自 Gatus 的小时聚合）----
     days = {}
@@ -133,16 +189,14 @@ def main():
     for item in merged[-100:]:
         end = item["end"] or now
         duration = max(0, int((end - item["start"]).total_seconds()))
-        severity = item["severity"]
-        if severity == "down" and duration < CRITICAL_MIN_SEC:
-            # 单次/两次探测失败就自愈的，不算重大：Watcher 那边也是这么判的（重试成功不开单）
-            severity = "warn"
+        severity = rules.collector_incident_severity(item["category"], duration, CRITICAL_MIN_SEC)
         incidents.append(
             {
                 "start": iso(item["start"]),
                 "end": iso(item["end"]),
                 "ongoing": item["end"] is None,
                 "severity": severity,
+                "category": item["category"],
                 "endpoints": sorted(item["endpoints"]),
                 "durationSec": duration,
             }

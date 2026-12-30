@@ -42,10 +42,12 @@
 | `.env.example` | 配置模板 | 新部署 |
 | `server/app.py` | 业务 API + v0.2 认证接口（登录/绑定/邮箱验证/重置/令牌签发/用户管理） | 后台全功能 |
 | `server/auth_core.py` | 密码策略、scrypt 哈希、5 位令牌生成与 HMAC 摘要、邮箱校验 | 所有认证安全边界 |
+| `server/health_rules.py` | watcher/collector 共用的探测四分类、连续段、恢复迟滞、事件级别（v0.3.0） | 所有告警判定与日历历史级别 |
 | `server/mail_templates.py` | 响应式 HTML + 纯文本邮件模板（验证码/重置/事件/测试） | 所有外发邮件外观与转义 |
 | `server/token_tool.py` | 本机令牌工具 CLI（bootstrap/login/invite/reset/status），已 COPY 进镜像 `/app/` | 登录令牌与首绑 |
 | `tests/test_auth_core.py` | 认证原语、密码边界、令牌绑定、模板转义/响应式单测 | CI backend |
-| `server/watch.py` | 后台任务：失败重试→开单、慢响应记录、邮件通知、RSS、自定义节点探测 | 自动化行为 |
+| `tests/test_health_rules.py` / `tests/test_watch_rules.py` | 分类/级别/collector SQLite 集成、假后端驱动真实 watcher.tick 状态机 | CI backend |
+| `server/watch.py` | 后台任务：四分类→重试/降级/慢记录→开单与同单升级、升级通知、迟滞恢复、RSS、自定义节点探测 | 自动化行为 |
 | `collector/collect.py` | 把 Gatus 的 SQLite 导成 `web/data/status.json` | 状态页数据 |
 | `config/gatus/config.yaml` | 探针定义（名称、URL、间隔、条件） | 监控目标 |
 | `caddy/Caddyfile` | 域名、反代、安全响应头、敏感路径 404 | 入口与安全 |
@@ -57,6 +59,7 @@
 | `.github/workflows/ci.yml` | CI：Python 语法+冒烟、前端构建、compose 校验 | PR 质量 |
 | `.github/workflows/release.yml` | 打 tag 自动构建镜像推 GHCR（amd64+arm64） | 镜像发布 |
 | `docs/AUTH.md` | v0.2 认证/令牌工具/邮箱验证/重置/邮件模板/迁移完整规范 | 认证改造与运维 |
+| `docs/RULES.md` | v0.3 健康分类、触发/升级/恢复条件矩阵、前端颜色映射、调参建议 | 告警与状态页判定 |
 | `docs/ARCHITECTURE.md` | 设计决策与取舍（为什么不用数据库、为什么先重试再开单） | 架构理解 |
 | `docs/USAGE.md` | 使用手册（首次登录、后台各页面、前台说明、备份升级） | 用户上手 |
 | `VERSION` | 版本号，`/api/health` 与后台侧栏显示 | 版本标识 |
@@ -139,6 +142,8 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 | `SMTP_HOST/PORT/USER/PASS/FROM/SECURE` | — | 邮件；也可在后台「通知」页配置（后台优先） |
 | `RETRY_TIMES` / `RETRY_GAP_SEC` | — | 失败重试次数与间隔，全失败才升红开单 |
 | `FAIL_THRESHOLD` | — | 连续失败多少次才进入「重试 → 开单」流程，默认 1（一次失败就重试确认） |
+| `DEGRADED_THRESHOLD` | — | 可连通但非可用性硬条件失败连续多少次开「严重」降级工单，默认 2 |
+| `CRITICAL_MIN_SEC` | — | 不可用持续门槛秒；watcher 从严重升重大 + collector 历史级别共用，默认 90。compose 已同时传入 watcher/collector |
 | `SLOW_MS` / `SLOW_STREAK` | — | 慢响应阈值（ms）与连续次数 |
 | `RECOVER_THRESHOLD` | — | 连续成功多少次判定恢复 |
 | `COLLECT_INTERVAL` / `INTERVAL_SEC` | — | 采集与 watcher 轮询间隔（秒） |
@@ -267,6 +272,19 @@ sh deploy/verify.sh <域名>                         # 分组逐项验收
 - `resolve_smtp()` 修复：默认设置里的 `smtpPort=465` 不再盖掉环境变量 `SMTP_PORT`；只有后台确实保存了 SMTP 主机/账号时才采用后台端口/加密方式（本地 TLS SMTP 桩实测发现）。
 - `save_settings()` 对 `notify.smtpPass` 为 `MASKED`、`None` 或空串时保留原密码，前端加载不再把掩码写回。
 - 本机原生部署的 QA 注意：PowerShell 脚本参数不能命名 `-Db`（与 `-Debug` 前缀冲突）；这是 `watchpost-local` 运行时脚本的坑，不在仓库生产代码中。
+
+### v0.3.0 判定分类与触发条件（2026-12）
+
+- 单一规则源 `server/health_rules.py`；Dockerfile 把它 COPY 到 `/app/health_rules.py`，collector 在 `/app/collect.py` 可直接 import；本机裸跑时 `collector/collect.py` 会把 `../server` 插入 `sys.path`。新增规则必须同时改 watcher/collector 测试，别在两边复制 if。
+- 探测四类：`healthy`/`slow`/`degraded`/`unavailable`。区分 degraded 与 unavailable 靠 Gatus `conditionResults`：可达（connected!=false 且 status>0）且失败 token 不含 `STATUS/CONNECTED/DNS_RCODE` 才是 degraded。Gatus API 的失败条件文本带实际值如 `[RESPONSE_TIME] (2500) < 2000`，DB 的条件文本不带值；规则只取方括号 token，二者都兼容。
+- 级别：不可用开单时按异常段年龄直接给 `major`（<CRITICAL_MIN_SEC）或 `critical`（≥门槛）；打开后只有 `auto=true && kind=outage && severity=major` 的未恢复工单会被 watcher 升 critical 并发 `/api/notify kind=escalated`。degraded 永远是 major，不因时长升级。短时不可用/降级在状态页是橙色 major，红色只留给持续不可用的 critical；`down/warn` 旧别名只用于兼容输入。
+- 历史 collector 改为读 `endpoint_results + endpoint_result_conditions` 给每个 Gatus UNHEALTHY 窗口定性；`endpoint_events` 保留做窗口起止。合并条件由 `inc.start <= last.end` 改成严格 `<`，首尾相接不再错误合并；窗口内出现任一 unavailable 合并后按 unavailable。结果超过 Gatus 保留条数时老事件无明细，回退 UNHEALTHY→unavailable、其他→degraded。不要恢复旧的「短 down 降 warn」逻辑。
+- watcher 旧 bug：`active_for(name)` 把 silent slow 也当成占位工单，慢记录存在时服务真挂了不会开 critical；v0.3 分离 `open_avail_for`/`open_slow_for`，更高优先级出现就关闭旧 slow；慢恢复要求连续 RECOVER_THRESHOLD 次正常速度，可用性恢复允许慢但成功（先恢复可用，再由慢记录跟踪）。
+- 自定义节点现在也进入可用性状态机（本地 samples 连续失败 + `confirm_failure(url)` 现场重试，开 outage/升级/恢复）；此前只会慢响应记录。自定义节点不产生 degraded（本地 probe 没有条件明细）。
+- 新配置 `DEGRADED_THRESHOLD=2` 已加入 compose watcher env、.env.example、watch.py 默认值、本机 start-watchpost.ps1 白名单；`CRITICAL_MIN_SEC` 之前只传 collector，现在也传 watcher（漏传会导致 watcher 用默认90而环境变量改了不生效）。
+- 通知新增 `kind=escalated`：`render_incident_mail()` 加 `[升级为重大]` 前缀，`mail_templates.incident_email(escalated=True)` 用「服务异常升级」 eyebrow/红强调；`/api/notify` 由 watcher 用服务令牌调用，API 创建非 silent 自动工单仍只负责首次通知，恢复仍不发。
+- 前端：`web/app.js severityClass` 把 major 映射为橙色 `major`（critical/down 才红）；`failedProbeState()` 复制 token 规则给组件行显示降级橙点；`dayState` 优先级 red>orange>yellow；`index.html` 资源版本升 v=39；`web/style.css` 新增 `--major:#f97316` 及 cal/dot/sev-tag 类；`incident.html` 同步。后台 `api.js severityClass` major→major，Tickets 筛选拆分重大/严重，Tickets/TicketDetail scoped CSS 加 `.sev-tag.major`；改完必须 `npm run build` 并提交 web/admin（Windows Vite 输出 index.html CRLF，提交前转 LF）。
+- 测试：`tests/test_health_rules.py`（含合成 Gatus SQLite 跑真实 collect.py）与 `tests/test_watch_rules.py`（内存假后端驱动真实 watch.tick）加入 unittest discover，总数 39；CI 会自动跑。
 
 ## 10. 已知限制
 

@@ -83,7 +83,8 @@ export const SEVERITY_OPTIONS = [
 ];
 
 export function severityClass(sev) {
-  if (sev === "critical" || sev === "major" || sev === "down") return "down";
+  if (sev === "critical" || sev === "down") return "down";
+  if (sev === "major") return "major";
   if (sev === "maintenance") return "maint";
   if (sev === "info") return "info";
   return "warn";

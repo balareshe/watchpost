@@ -49,6 +49,7 @@
     border-radius: 999px; border: 1px solid; vertical-align: 1px; margin-left: 4px;
   }
   .sev-badge.down { color: #b42318; background: #fef3f2; border-color: #fecdca; }
+  .sev-badge.major { color: #c2410c; background: #fff7ed; border-color: #fdba74; }
   .sev-badge.warn { color: #b45309; background: #fff7ed; border-color: #f5c48a; }
   .sev-badge.maint { color: #1d4ed8; background: #eff6ff; border-color: #bfdbfe; }
   .sev-badge.info { color: #4b5563; background: #f3f4f6; border-color: #e5e7eb; }
@@ -73,7 +74,8 @@
   var SEVERITY_LABEL = { critical: "重大", major: "严重", minor: "一般", info: "提示", maintenance: "维护", down: "重大", warn: "一般" };
 
   function severityClass(sev) {
-    if (sev === "critical" || sev === "major" || sev === "down") return "down";
+    if (sev === "critical" || sev === "down") return "down";
+    if (sev === "major") return "major";
     if (sev === "maintenance") return "maint";
     if (sev === "info") return "info";
     return "warn";

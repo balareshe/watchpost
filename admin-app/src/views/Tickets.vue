@@ -4,7 +4,8 @@ import { useRouter } from "vue-router";
 import { get, fmt, STATUS_LABEL, severityClass, severityLabel } from "../api";
 
 const SEVERITY_FILTERS = [
-  { value: "down", label: "重大 / 严重" },
+  { value: "down", label: "重大" },
+  { value: "major", label: "严重" },
   { value: "warn", label: "一般" },
   { value: "maint", label: "维护" },
   { value: "info", label: "提示" }
@@ -179,6 +180,12 @@ onMounted(load);
   color: #b42318;
   background: #fef3f2;
   border-color: #fecdca;
+}
+
+.sev-tag.major {
+  color: #c2410c;
+  background: #fff7ed;
+  border-color: #fdba74;
 }
 
 .sev-tag.warn {

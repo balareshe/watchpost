@@ -137,8 +137,12 @@ DEFAULT_SETTINGS = {
     "templates": {
         "downTitle": "{name} 无法访问（{time} 起）",
         "downSummary": "自动监控发现「{name}」无法正常访问：连续 {fails} 次探测失败，"
-                       "立即重试 {retries} 次仍未恢复，异常始于 {startedAt}。已自动创建工单，等待值班确认。",
+                       "立即重试 {retries} 次仍未恢复，异常始于 {startedAt}。已自动创建工单并按严重程度持续跟踪。",
         "downUpdate": "最近一次探测：{status}，{cost}。自动监控已创建工单。",
+        "degradedTitle": "{name} 服务降级（{time} 起）",
+        "degradedSummary": "自动监控发现「{name}」可连通但未满足服务条件：连续 {streak} 次探测降级，"
+                           "未通过条件：{conditions}。可用性可能未完全中断，已自动创建严重工单，等待值班确认。",
+        "degradedUpdate": "最近一次探测：{status}，{cost}。未通过条件：{conditions}。",
         "slowTitle": "{name} 响应变慢（{time} 起）",
         "slowSummary": "自动监控发现「{name}」响应变慢：连续 {streak} 次探测耗时超过 {threshold} ms，"
                        "最近一次 {lastMs} ms。可用性未受影响，已记录以便观察。",
@@ -333,6 +337,8 @@ def apply_update(name, item, body):
             item["affected"] = clean_list(body["affected"])
         if "severity" in body:
             item["severity"] = norm_severity(body["severity"])
+        if "kind" in body:
+            item["kind"] = text(body["kind"], 20)
     elif name == "announcements":
         for key in ("title", "body"):
             if key in body:
@@ -702,16 +708,19 @@ def render_incident_mail(site, incident, kind, subject_tpl, body_tpl):
         "url": SITE_URL + "/incident.html?id=" + str(incident.get("id") or ""),
     }
     resolved = kind == "resolved"
+    escalated = kind == "escalated"
     if resolved:
         subject_tpl = "[已恢复] " + subject_tpl
         ctx["title"] = "%s（已恢复）" % ctx["title"]
+    elif escalated:
+        subject_tpl = "[升级为重大] " + subject_tpl
     subject = render_template(subject_tpl, ctx)
     message_text = render_template(body_tpl, ctx)
     html_body, plain = mailtmpl.incident_email(
         site, ctx["title"], message_text, components=ctx["components"],
         severity_label=ctx["severity"], severity_key=severity_key,
         status_label=STATUS_LABEL.get(ctx["status"], ctx["status"]),
-        time_text=ctx["time"], url=ctx["url"], resolved=resolved,
+        time_text=ctx["time"], url=ctx["url"], resolved=resolved, escalated=escalated,
     )
     return subject, plain, html_body
 
