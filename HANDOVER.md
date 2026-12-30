@@ -1,6 +1,8 @@
 # Watchpost 交接文档
 
-> **v0.2.0 重要变更**：后台认证已重建为「令牌 + 密码」双因素，新增首次绑定、成员激活、强制邮箱验证、密码重置和响应式 HTML 邮件模板。接手请先读 [docs/AUTH.md](docs/AUTH.md)；下文第 25–27 条关于旧安装向导的记录仅作历史参考，相关接口与向导已移除。
+> **v0.4.0 认证变更**：日常登录第二因素改为绑定在成员手机令牌 App 上的标准 TOTP（Google/Microsoft Authenticator、1Password 等，6 位/SHA1/30 秒），扫码绑定、一次一用防重放；服务器不再签发登录令牌，5 位随机码只作一次性绑定/重置邀请。详见 [docs/AUTH.md](docs/AUTH.md)。
+>
+> **v0.2.0 重要变更**：后台认证已重建为「令牌 + 密码」双因素，新增首次绑定、成员激活、强制邮箱验证、密码重置和响应式 HTML 邮件模板。接手请先读 [docs/AUTH.md](docs/AUTH.md)；下文第 25–27 条关于旧安装向导与 v0.2/v0.3 服务器签发登录令牌的记录仅作历史参考，相关接口与向导已移除。
 
 面向接手维护的人：项目是什么、文件在哪、怎么部署更新、出问题怎么查、以及我们踩过的坑。
 
@@ -41,11 +43,11 @@
 | `Dockerfile` | 核心镜像（api / watcher / collector 共用） | 三个容器 |
 | `.env.example` | 配置模板 | 新部署 |
 | `server/app.py` | 业务 API + v0.2 认证接口（登录/绑定/邮箱验证/重置/令牌签发/用户管理） | 后台全功能 |
-| `server/auth_core.py` | 密码策略、scrypt 哈希、5 位令牌生成与 HMAC 摘要、邮箱校验 | 所有认证安全边界 |
+| `server/auth_core.py` | 密码策略、scrypt 哈希、5 位绑定邀请摘要、RFC6238 TOTP 生成校验/防重放、otpauth URI、邮箱校验 | 所有认证安全边界 |
 | `server/health_rules.py` | watcher/collector 共用的探测四分类、连续段、恢复迟滞、事件级别（v0.3.0） | 所有告警判定与日历历史级别 |
 | `server/mail_templates.py` | 响应式 HTML + 纯文本邮件模板（验证码/重置/事件/测试） | 所有外发邮件外观与转义 |
-| `server/token_tool.py` | 本机令牌工具 CLI（bootstrap/login/invite/reset/status），已 COPY 进镜像 `/app/` | 登录令牌与首绑 |
-| `tests/test_auth_core.py` | 认证原语、密码边界、令牌绑定、模板转义/响应式单测 | CI backend |
+| `server/token_tool.py` | 本机绑定邀请工具 CLI（bootstrap/invite/reset/status；login 已弃用只提示），已 COPY 进镜像 `/app/` | 令牌 App 首绑与找回 |
+| `tests/test_auth_core.py` | 认证原语、密码边界、邀请摘要、RFC6238 TOTP 向量/窗口/重放、otpauth URI、模板转义/响应式单测 | CI backend |
 | `tests/test_health_rules.py` / `tests/test_watch_rules.py` | 分类/级别/collector SQLite 集成、假后端驱动真实 watcher.tick 状态机 | CI backend |
 | `server/watch.py` | 后台任务：四分类→重试/降级/慢记录→开单与同单升级、升级通知、迟滞恢复、RSS、自定义节点探测 | 自动化行为 |
 | `collector/collect.py` | 把 Gatus 的 SQLite 导成 `web/data/status.json` | 状态页数据 |
@@ -99,10 +101,10 @@ watchpost_caddy-config   Caddy 配置缓存
 cp .env.example .env      # 至少改 ADMIN_TOKEN（随机 24 位以上）
 docker compose pull
 docker compose up -d
-# 首次绑定管理员：生成 5 位初始化令牌，再到 /admin/ 设置管理员用户名与密码
+# 首次绑定：生成 5 位一次性初始化邀请码，再到 /admin/ 扫码把令牌 App 绑定到管理员账号
 docker compose exec status-api python token_tool.py bootstrap
-# 以后每次登录前为该账号签发新的 5 位登录令牌
-docker compose exec status-api python token_tool.py login <用户名>
+# 日常登录不再运行工具：用令牌 App 当前 6 位 TOTP 动态码 + 用户名 + 密码
+# 遗失手机/重置绑定并换密：docker compose exec status-api python token_tool.py reset <用户名>
 sh deploy/verify.sh <域名>
 ```
 
@@ -135,7 +137,8 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 |---|---|---|
 | `ADMIN_TOKEN` | ✅ | 根服务令牌：watcher 调 API、令牌工具签发一次性令牌（HMAC 密钥也由它派生）；随机 24 位以上，泄露即轮换 |
 | `ADMIN_EMAILS` | — | v0.2 起已废弃：仅空库迁移时播种待绑定管理员，不再赋予登录权限 |
-| `LOGIN_TOKEN_TTL` / `INVITE_TOKEN_TTL` / `BOOTSTRAP_TOKEN_TTL` / `RESET_TOKEN_TTL` | — | 一次性令牌有效期秒，默认 300 / 3600 / 1800 / 1800 |
+| `INVITE_TOKEN_TTL` / `BOOTSTRAP_TOKEN_TTL` / `RESET_TOKEN_TTL` | — | 5 位一次性绑定/重置**邀请码**有效期秒，默认 3600 / 1800 / 1800（不再有登录令牌 TTL） |
+| `MFA_ENROLL_TTL` / `MFA_ISSUER` | — | 令牌 App 扫码待确认密钥有效期（默认 600 秒且不超过邀请码）；App 内发行方名称（默认 Watchpost） |
 | `SMTP_HOST` + `SMTP_USER` | — | 两者都可用即视为邮箱服务开启：普通成员强制验证邮箱、管理员每小时提醒；未开启则全员免邮箱验证 |
 | `DOMAIN` / `PUBLIC_URL` | ✅ | 域名与完整地址（Caddy 模板变量 / 通知链接） |
 | `WATCHPOST_VERSION` | — | 镜像版本，空则 `latest` |
@@ -285,6 +288,19 @@ sh deploy/verify.sh <域名>                         # 分组逐项验收
 - 通知新增 `kind=escalated`：`render_incident_mail()` 加 `[升级为重大]` 前缀，`mail_templates.incident_email(escalated=True)` 用「服务异常升级」 eyebrow/红强调；`/api/notify` 由 watcher 用服务令牌调用，API 创建非 silent 自动工单仍只负责首次通知，恢复仍不发。
 - 前端：`web/app.js severityClass` 把 major 映射为橙色 `major`（critical/down 才红）；`failedProbeState()` 复制 token 规则给组件行显示降级橙点；`dayState` 优先级 red>orange>yellow；`index.html` 资源版本升 v=39；`web/style.css` 新增 `--major:#f97316` 及 cal/dot/sev-tag 类；`incident.html` 同步。后台 `api.js severityClass` major→major，Tickets 筛选拆分重大/严重，Tickets/TicketDetail scoped CSS 加 `.sev-tag.major`；改完必须 `npm run build` 并提交 web/admin（Windows Vite 输出 index.html CRLF，提交前转 LF）。
 - 测试：`tests/test_health_rules.py`（含合成 Gatus SQLite 跑真实 collect.py）与 `tests/test_watch_rules.py`（内存假后端驱动真实 watch.tick）加入 unittest discover，总数 39；CI 会自动跑。
+
+### v0.4.0 令牌 App（TOTP）绑定与登录（2026-12）
+
+- `server/auth_core.py` 新增标准 TOTP：20字节随机 Base32密钥（32字符无填充）、HMAC-SHA1、6位、30秒。`totp_at(secret, for_time, digits=...)`、`verify_totp(secret, code, last_step=None, now=None, window=1)` 返回 `(ok, matched_step)`，只接受 matched_step > last_step（单调防重放）；`normalize_totp_code` 去空格只收6位数字。RFC6238 SHA1 官方向量（T=59→94287082 等）在 tests/test_auth_core.py。`totp_uri` 输出 `otpauth://totp/Watchpost%3A<user>?secret=...&issuer=...&algorithm=SHA1&digits=6&period=30`。
+- 重要：原需求「5位随机码」与主流令牌 App 不兼容；v0.4 登录动态码为 App 标准6位，5位只保留给服务器签发的一次性绑定/重置邀请码（`TOKEN_PURPOSES=("bootstrap","invite","reset")`，`"login"` 明确报错/工具提示弃用）。不要再添加 login purpose 或服务器登录令牌。
+- `AUTH_SCHEMA=3`。迁移清空 `authTokens/mfaEnrollments/sessions.json`，所有用户保留密码但 `mfaEnabled=false,totpSecret="",totpLastStep=null,totpBoundAt=null`。`is_active_user` 仍看 state active+passwordHash（供 CLI reset 给旧账号重绑）；`session_user`/登录还要求 `is_mfa_ready`。旧启用管理员存在时 bootstrapRequired=false，需 `token_tool.py reset admin` 后经 Bind 页重新绑定 App，不能重新 bootstrap。
+- 两步绑定：`POST /api/auth/bootstrap/begin {token,username}` 和 `/api/auth/bind/begin {token}` 验证5位邀请但不消费，调用 `create_mfa_enrollment(data,purpose,token_record,user,username)` 生成 `mfaEnrollments` 待确认记录（随机secret、expiresAt=min(now+MFA_ENROLL_TTL, token.exp)）并返回 `enrollment_payload`（enrollmentId,mode,username,issuer,account,secret,formattedSecret,otpauthUri,digits6,period30）。同一 tokenId 重复 begin 会替换旧 enrollment。`/bootstrap/complete` 与 `/bind/complete` 接收 `{enrollmentId,password,totp}`：校验未过期、对应 token 仍活动、用户名占用/账号状态、密码策略、TOTP；成功才写正式 `totpSecret,mfaEnabled=true,totpLastStep=matched,totpBoundAt`，消费邀请删 enrollment。invite 自动建会话（kind invite）；reset 替换密码+密钥、删该用户所有 tokens/enrollments、drop sessions、不自动登录。旧单步 `/api/auth/bootstrap` `/api/auth/bind` 返回410。
+- 登录 `POST /api/auth/login {username,password,totp}`（旧字段 token/code 兼容读取但只收6位TOTP）。未知账号或密码错先 dummy/scrypt；密码正确但未绑 App 返回409 code MFA_NOT_BOUND（不泄露给密码错者）；TOTP错或重放统一401并计入 login_blocked 用户名5/15min IP20/15min。成功在 LOCK 内把 lastStep 设为 matched_step 并保存，create_session。`totpLastStep` 持久化在数据文件，所以重启也不可重放旧码；绑定时用掉的码同一时间步/更早也不可用于登录，需等下一个30秒码。允许 ±1 步。
+- `public_user/me_payload` 增加 mfaEnabled/totpBoundAt（me mfaEnabled），绝不返回 totpSecret 或 enrollment secret。`/api/auth/status` 返回 `enrollTtlSec` 与 `mfa:{type:"totp",algorithm:"SHA1",digits:6,period:30,issuer,window:1}`，不再有 loginTokenTtlSec。`/api/auth/tokens {"purpose":"login"}` 返回400。reset purpose 仍需 is_active_user；管理员会话在 smtp_on 时不能签 reset（CLI service 可破窗）。邮箱重置密码只换 passwordHash 不动 TOTP。
+- 前端新增依赖 `qrcode@^1.5.4`（MIT，写入 package.json/lock/NOTICE），`admin-app/src/components/TotpEnroll.vue` 用 QRCode.toDataURL 渲染 otpauth URI，同显发行方/账号/TOTP参数/4位分组手动密钥/复制。重写 Setup.vue、Bind.vue 为两步：第1步邀请码(+用户名)调 begin，第2步显示二维码+密码+6位totp调 complete；旧码失效可返回第1步。Login.vue 改6位 `#login-totp` 提交 `{username,password,totp}`；Forget 文案说明邮箱只改密码不解绑App；Settings 展示 mfaEnabled/新规则；store session 加 mfaEnabled；Users.vue 去掉生成登录令牌，只保留 invite 和 smtp off 时 reset，状态区分待绑定/待绑定令牌App/正常，文案全面更新。style.css 新增 .totp-enroll/.totp-qr-box/.totp-info/.totp-kv/.totp-secret/.totp-code-input/.totp-apps 等，620px 下二维码纵向居中。构建产物 index--Fool_Fv.css + index-IJ_H6J6Y.js（v0.3 旧 assets 删除）；Windows Vite index CRLF 提交前转 LF。
+- token_tool.py 更新为绑定邀请工具：bootstrap/invite/reset/status；保留 login 子命令只为打印弃用提示返回2；输出「绑定邀请码（5位）」并指导扫码+动态码。compose 移除 LOGIN_TOKEN_TTL，新增 MFA_ENROLL_TTL/MFA_ISSUER；.env.example/native start脚本同步。verify.sh 旧的 v0.2 策略检查仍能通过（tokenDigits5/password）；发布后建议扩展检查 mfa digits6。
+- 测试：test_auth_core.py 原 TokenTests 第一个测试改 invite；新增 test_login_purpose_removed；TotpTests 5项含 RFC 8位/默认6位、密钥生成/格式化/otpauth URI、±窗口/重放/下步成功/错误码。全仓 unittest 45 项全绿（v0.3 39 + 新增 TOTP/邀请用途/流程测试 6）。
+- 本机 v0.3→v0.4 升级需一次 CLI reset admin 后真实浏览器扫码绑定+登录验证；自动化测试用 auth_core.totp_at 模拟令牌 App 当前/下一步动态码。测试完应恢复 admin 到未绑定 mfa 状态或明确留出可绑定路径，不能把只存在测试脚本里的 secret 留在正式绑定。最终交付让用户自己扫码。
 
 ## 10. 已知限制
 

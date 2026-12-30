@@ -12,8 +12,9 @@ const form = ref({ username: "", role: "viewer", name: "" });
 const shownToken = ref(null);
 const copied = ref(false);
 
-const activeCount = computed(() => list.value.filter((u) => u.state === "active").length);
-const pendingCount = computed(() => list.value.filter((u) => u.state !== "active").length);
+const isReady = (u) => u.state === "active" && u.mfaEnabled;
+const activeCount = computed(() => list.value.filter(isReady).length);
+const pendingCount = computed(() => list.value.filter((u) => !isReady(u)).length);
 
 const ROLE_OPTIONS = [
   { value: "admin", label: "管理员（全部权限）" },
@@ -66,10 +67,10 @@ async function add() {
   busy.value = true;
   try {
     const res = await post("/api/users", { username, role: form.value.role, name: form.value.name.trim() });
-    note("成员已创建，状态为「待绑定」。请把绑定令牌交给成员完成首次绑定。", true);
+    note("成员已创建，状态为「待绑定」。请把 5 位绑定邀请码交给成员，由本人用令牌 App 扫码绑定并设置密码。", true);
     form.value = { username: "", role: "viewer", name: "" };
     await load();
-    presentToken({ ...res.invite, username: res.user.username }, "成员首次绑定令牌");
+    presentToken({ ...res.invite, username: res.user.username }, "成员首次绑定邀请码");
   } catch (e) {
     note("创建失败：" + e.message, false);
   } finally {
@@ -81,12 +82,11 @@ async function issue(u, purpose) {
   try {
     const res = await post("/api/auth/tokens", { purpose, username: u.username });
     const label = {
-      invite: "成员首次绑定令牌",
-      login: "登录令牌（仅本次登录有效）",
-      reset: "重置凭据令牌（邮箱未开启时的通道）"
-    }[purpose] || "一次性令牌";
+      invite: "成员首次绑定邀请码",
+      reset: "重置密码并重新绑定令牌 App 邀请码"
+    }[purpose] || "一次性绑定邀请码";
     presentToken(res, label);
-    note("已签发新的 " + label + "，旧令牌同时失效。", true);
+    note("已签发新的 " + label + "，该账号旧的邀请码同时失效。", true);
   } catch (e) {
     note("签发失败：" + e.message, false);
   }
@@ -137,7 +137,8 @@ async function remove(u) {
 }
 
 function mailStatus(u) {
-  if (u.state !== "active") return "绑定后设置密码；邮箱开启时还需绑定并验证邮箱";
+  if (u.state !== "active") return "等待成员用邀请码绑定令牌 App 并设置密码";
+  if (!u.mfaEnabled) return "密码已存在，但尚未绑定令牌 App · 需用重置邀请码重新绑定后才能登录";
   if (!session.emailServiceEnabled) return "邮箱服务未开启 · 无需验证邮箱";
   if (u.emailVerified) return "邮箱已验证 · " + u.email;
   return (u.email ? "邮箱未验证 · " + u.email : "未绑定邮箱") + (u.role === "admin" ? " · 管理员每小时提醒一次" : " · 成员使用后台前必须完成验证");
@@ -163,10 +164,10 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
   <div v-if="isAdmin()" class="card auth-rules">
     <h2>成员接入流程</h2>
     <div class="flow-grid">
-      <div><b>01</b><span>管理员创建成员，系统生成 5 位一次性绑定令牌（只显示一次）。</span></div>
-      <div><b>02</b><span>成员在登录页「首次绑定」输入令牌并设置 30–128 位强密码。</span></div>
+      <div><b>01</b><span>管理员创建成员，系统生成 5 位一次性绑定邀请码（只显示一次）。</span></div>
+      <div><b>02</b><span>成员在「首次绑定 / 重置令牌 App」输入邀请码，用令牌 App 扫描二维码（或手动密钥），设置 30–128 位强密码，并提交 App 当前 6 位动态码。</span></div>
       <div><b>03</b><span>邮箱服务开启时，普通成员还必须绑定并验证邮箱才能使用后台。</span></div>
-      <div><b>04</b><span>以后每次登录都要：用户名 + 密码 + 新的登录令牌。</span></div>
+      <div><b>04</b><span>以后每次登录都要：用户名 + 密码 + 令牌 App 当前 6 位动态码（每 30 秒更新、一次一用）。</span></div>
     </div>
   </div>
 
@@ -187,10 +188,10 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
     <label for="new-name">备注名（可空）</label>
     <input id="new-name" v-model="form.name" type="text" maxlength="40" placeholder="例如：值班同事" autocomplete="off" />
     <div class="row-actions">
-      <button class="primary" :disabled="busy" @click="add">{{ busy ? "正在创建…" : "创建成员并生成绑定令牌" }}</button>
+      <button class="primary" :disabled="busy" @click="add">{{ busy ? "正在创建…" : "创建成员并生成绑定邀请码" }}</button>
       <span class="msg" :class="msgOk ? 'ok' : 'err'" role="status">{{ msg }}</span>
     </div>
-    <p class="field-hint">新成员不能由管理员代设密码：必须本人用绑定令牌完成首次绑定并设置密码。</p>
+    <p class="field-hint">新成员不能由管理员代设密码或代绑令牌 App：必须本人用邀请码扫码绑定、设置密码并提交 App 动态码。</p>
   </div>
 
   <div class="card">
@@ -202,7 +203,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
         <span class="user-name">{{ u.username }}</span>
         <span v-if="u.name" class="muted">{{ u.name }}</span>
         <span class="badge" :class="roleClass(u.role)">{{ u.role === "admin" ? "管理员" : u.role === "maintainer" ? "维护人员" : "只读" }}</span>
-        <span class="badge" :class="u.state === 'active' ? 'resolved' : 'pending'">{{ u.state === "active" ? "正常" : "待绑定" }}</span>
+        <span class="badge" :class="isReady(u) ? 'resolved' : 'pending'">{{ isReady(u) ? "正常" : (u.state === "active" ? "待绑定令牌 App" : "待绑定") }}</span>
         <span v-if="isSelf(u)" class="badge self-badge">当前账号</span>
         <span v-if="u.enabled === false" class="badge danger-badge">已停用</span>
       </div>
@@ -215,11 +216,10 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
       </div>
       <div v-if="isAdmin()" class="row-actions user-actions">
         <template v-if="u.state !== 'active'">
-          <button class="primary" @click="issue(u, 'invite')">生成绑定令牌</button>
+          <button class="primary" @click="issue(u, 'invite')">生成绑定邀请码</button>
         </template>
         <template v-else>
-          <button @click="issue(u, 'login')">生成登录令牌</button>
-          <button v-if="!session.emailServiceEnabled" @click="issue(u, 'reset')">生成重置令牌</button>
+          <button v-if="!session.emailServiceEnabled" :class="{ primary: !u.mfaEnabled }" @click="issue(u, 'reset')">{{ u.mfaEnabled ? "重置密码 / 令牌 App" : "生成重置邀请码以绑定令牌 App" }}</button>
         </template>
         <select v-if="!isSelf(u)" :value="u.role" aria-label="修改角色" @change="saveRole(u, $event.target.value)">
           <option value="admin">管理员</option>
@@ -231,7 +231,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
       </div>
     </div>
     <p v-if="isAdmin()" class="field-hint">
-      登录令牌默认 5 分钟内有效、只能使用一次；重新生成会让该成员的旧令牌立即失效。邮箱服务开启时，重置密码走绑定邮箱验证码；未开启时可用「生成重置令牌」。
+      5 位随机码只是绑定/重置邀请码：成员在绑定页用它换取令牌 App 二维码，之后每次登录的 6 位动态码由 App 本地生成，不需要管理员再签发。重置邀请码会清除该成员旧会话、重置密码并要求重新绑定令牌 App；邮箱开启时请由服务器管理员用令牌工具签发紧急重置邀请码。
     </p>
   </div>
 
@@ -239,10 +239,10 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
     <div class="modal-card token-card">
       <div class="eyebrow">{{ shownToken.label }}</div>
       <h2 id="token-modal-title">{{ shownToken.username }}</h2>
-      <div class="token-display" aria-label="5 位一次性令牌">{{ shownToken.code }}</div>
-      <p class="token-expire">有效期至 {{ fmt(shownToken.expiresAt) }}，仅可使用一次。关闭后不会再次显示。</p>
+      <div class="token-display" aria-label="5 位一次性绑定邀请码">{{ shownToken.code }}</div>
+      <p class="token-expire">有效期至 {{ fmt(shownToken.expiresAt) }}，仅可使用一次。它只用于开始绑定令牌 App；关闭后不会再次显示。</p>
       <div class="row-actions token-actions">
-        <button class="primary" @click="copyToken">{{ copied ? "已复制" : "复制令牌" }}</button>
+        <button class="primary" @click="copyToken">{{ copied ? "已复制" : "复制邀请码" }}</button>
         <button @click="shownToken = null">我已转交，关闭</button>
       </div>
     </div>

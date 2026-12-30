@@ -10,6 +10,7 @@ export const session = reactive({
   name: "",
   email: "",
   emailVerified: false,
+  mfaEnabled: false,
   emailServiceEnabled: false,
   emailVerificationRequired: false,
   emailReminderDue: false,
@@ -30,6 +31,7 @@ function applyMe(me) {
   session.name = me.name || "";
   session.email = me.email || "";
   session.emailVerified = !!me.emailVerified;
+  session.mfaEnabled = !!me.mfaEnabled;
   session.emailServiceEnabled = !!me.emailServiceEnabled;
   session.emailVerificationRequired = !!me.emailVerificationRequired;
   session.emailReminderDue = !!me.emailReminderDue;
@@ -43,6 +45,7 @@ export function resetSession() {
   session.name = "";
   session.email = "";
   session.emailVerified = false;
+  session.mfaEnabled = false;
   session.emailServiceEnabled = false;
   session.emailVerificationRequired = false;
   session.emailReminderDue = false;

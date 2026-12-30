@@ -79,7 +79,7 @@ class TokenTests(unittest.TestCase):
     def test_five_digits_and_server_bound_digest(self):
         seen = set()
         for _ in range(100):
-            rec, code = auth.make_token(self.SECRET, "login", "u1", 300)
+            rec, code = auth.make_token(self.SECRET, "invite", "u1", 300)
             self.assertRegex(code, r"^[0-9]{5}$")
             self.assertTrue(auth.token_matches(rec, self.SECRET, code))
             self.assertFalse(auth.token_matches(rec, "another-secret", code))
@@ -100,6 +100,70 @@ class TokenTests(unittest.TestCase):
     def test_bind_tag_unique_helper(self):
         self.assertEqual(len(auth.bind_tag(self.SECRET, "12345")), 64)
         self.assertNotEqual(auth.bind_tag(self.SECRET, "12345"), auth.bind_tag(self.SECRET, "12346"))
+
+    def test_login_purpose_removed(self):
+        with self.assertRaises(ValueError):
+            auth.make_token(self.SECRET, "login", "u1", 300)
+
+
+class TotpTests(unittest.TestCase):
+    # RFC 6238 Appendix B 的 SHA1 测试密钥（ASCII "12345678901234567890" 的 Base32）
+    RFC_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+
+    def test_rfc6238_sha1_vectors_8_digits(self):
+        vectors = [(59, "94287082"), (1111111109, "07081804"), (1111111111, "14050471"),
+                   (1234567890, "89005924"), (2000000000, "69279037"), (20000000000, "65353130")]
+        for moment, expected in vectors:
+            self.assertEqual(auth.totp_at(self.RFC_SECRET, for_time=moment, digits=8), expected)
+
+    def test_default_six_digits(self):
+        self.assertEqual(auth.totp_at(self.RFC_SECRET, for_time=59), "287082")
+        self.assertEqual(auth.totp_at(self.RFC_SECRET, for_time=1111111109), "081804")
+
+    def test_secret_generation_format_and_uri(self):
+        secrets_seen = {auth.new_totp_secret() for _ in range(10)}
+        self.assertEqual(len(secrets_seen), 10)
+        secret = auth.new_totp_secret()
+        self.assertEqual(len(secret), 32)  # 160 bit Base32
+        self.assertRegex(secret, r"^[A-Z2-7]+$")
+        self.assertEqual(auth.normalize_totp_secret(auth.format_totp_secret(secret)), secret)
+        uri = auth.totp_uri("Watchpost", "admin", secret)
+        self.assertTrue(uri.startswith("otpauth://totp/Watchpost%3Aadmin?"))
+        self.assertIn("secret=" + secret, uri)
+        self.assertIn("issuer=Watchpost", uri)
+        self.assertIn("algorithm=SHA1", uri)
+        self.assertIn("digits=6", uri)
+        self.assertIn("period=30", uri)
+
+    def test_verify_window_replay_and_next_code(self):
+        secret = auth.new_totp_secret()
+        now = 1_800_000_010.0
+        step = int(now // 30)
+        current = auth.totp_at(secret, for_time=now)
+        ok, matched = auth.verify_totp(secret, current, now=now)
+        self.assertTrue(ok)
+        self.assertEqual(matched, step)
+        # 同一时间步重放（即使还没到 30 秒）必须拒绝
+        self.assertEqual(auth.verify_totp(secret, current, last_step=step, now=now + 10), (False, None))
+        # 下一个 30 秒窗口的新码可用
+        next_code = auth.totp_at(secret, for_time=now + 30)
+        ok, matched = auth.verify_totp(secret, next_code, last_step=step, now=now + 30)
+        self.assertTrue(ok)
+        self.assertEqual(matched, step + 1)
+
+    def test_clock_skew_window_and_wrong_code(self):
+        secret = auth.new_totp_secret()
+        now = 1_800_000_015.0
+        previous = auth.totp_at(secret, for_time=now - 30)
+        ok, matched = auth.verify_totp(secret, previous, last_step=None, now=now)
+        self.assertTrue(ok)
+        self.assertEqual(matched, int(now // 30) - 1)
+        # 超过 ±1 个时间步的旧码不接受
+        too_old = auth.totp_at(secret, for_time=now - 90)
+        self.assertEqual(auth.verify_totp(secret, too_old, now=now), (False, None))
+        self.assertEqual(auth.verify_totp(secret, "000000" if previous != "000000" else "111111", now=now), (False, None))
+        self.assertEqual(auth.verify_totp(secret, "abcdef", now=now), (False, None))
+        self.assertEqual(auth.verify_totp("not-base32!!", previous, now=now), (False, None))
 
 
 class MailTemplateTests(unittest.TestCase):

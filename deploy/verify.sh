@@ -45,6 +45,12 @@ case "$auth_status" in
   *)
     printf '  [FAIL] %-34s 未返回 v0.2 认证策略：%s\n' "v0.2 认证策略" "$auth_status"; FAIL=$((FAIL+1)) ;;
 esac
+case "$auth_status" in
+  *'"type": "totp"'*'"digits": 6'*'"period": 30'*)
+    printf '  [OK]   %-34s TOTP 6 位 / 30 秒\n' "v0.4 令牌 App 标准" ;;
+  *)
+    printf '  [FAIL] %-34s 认证状态未声明标准 TOTP：%s\n' "v0.4 令牌 App 标准" "$auth_status"; FAIL=$((FAIL+1)) ;;
+esac
 
 echo "== 4. 安全头 =="
 for h in strict-transport-security x-content-type-options x-frame-options content-security-policy referrer-policy; do

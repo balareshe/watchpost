@@ -54,11 +54,13 @@ def _env_int(name, default):
         return default
 
 
-# 5 位一次性令牌的有效期（秒）：登录令牌很短，绑定类令牌给足操作时间
-LOGIN_TOKEN_TTL = _env_int("LOGIN_TOKEN_TTL", 300)
+# 5 位一次性「绑定邀请」令牌的有效期（秒）；日常登录动态码由令牌 App 本地生成，不经过服务器签发
 INVITE_TOKEN_TTL = _env_int("INVITE_TOKEN_TTL", 3600)
 BOOTSTRAP_TOKEN_TTL = _env_int("BOOTSTRAP_TOKEN_TTL", 1800)
 RESET_TOKEN_TTL = _env_int("RESET_TOKEN_TTL", 1800)
+# 扫码绑定令牌 App 的二维码/密钥有效期（秒），且不会超过邀请令牌本身的有效期
+ENROLL_TTL_SEC = _env_int("MFA_ENROLL_TTL", 600)
+MFA_ISSUER = (os.environ.get("MFA_ISSUER") or auth.TOTP_ISSUER).strip()[:64] or auth.TOTP_ISSUER
 EMAIL_CODE_TTL = 600
 EMAIL_CODE_RESEND = 60
 EMAIL_CODE_MAX_PER_HOUR = 5
@@ -66,7 +68,7 @@ EMAIL_REMINDER_SEC = 3600
 LOGIN_FAIL_LIMIT = 5
 LOGIN_FAIL_WINDOW = 900
 MAX_EMAIL_CHANGES_PER_HOUR = 5
-AUTH_SCHEMA = 2
+AUTH_SCHEMA = 3
 try:
     APP_VERSION = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION"), encoding="utf-8").read().strip()
 except OSError:
@@ -113,6 +115,8 @@ def load():
         data["settings"] = {}
     if not isinstance(data.get("authTokens"), list):
         data["authTokens"] = []
+    if not isinstance(data.get("mfaEnrollments"), list):
+        data["mfaEnrollments"] = []
     return data
 
 
@@ -306,6 +310,10 @@ def build_user(body):
         "pendingEmail": "",
         "passwordHash": None,
         "passwordUpdatedAt": None,
+        "mfaEnabled": False,
+        "totpSecret": "",
+        "totpLastStep": None,
+        "totpBoundAt": None,
         "state": "pending_bind",
         "name": text(body.get("name"), 40),
         "role": body.get("role") if body.get("role") in ROLES else "viewer",
@@ -381,7 +389,7 @@ def apply_update(name, item, body):
     return item
 
 
-# ---------------- 登录 / 会话 / 账号（v2：令牌 + 密码 + 邮箱验证） ----------------
+# ---------------- 登录 / 会话 / 账号（v3：令牌 App TOTP + 密码 + 邮箱验证） ----------------
 
 def load_sessions():
     try:
@@ -434,6 +442,11 @@ def is_active_user(user):
                 and user.get("state") == "active" and user.get("passwordHash"))
 
 
+def is_mfa_ready(user):
+    """是否已把令牌 App（TOTP）绑定到该账号。"""
+    return bool(user and user.get("mfaEnabled") and user.get("totpSecret"))
+
+
 def is_active_admin(user):
     return bool(is_active_user(user) and user.get("role") == "admin")
 
@@ -456,6 +469,8 @@ def public_user(user):
         "emailVerifiedAt": user.get("emailVerifiedAt"),
         "hasPassword": bool(user.get("passwordHash")),
         "passwordUpdatedAt": user.get("passwordUpdatedAt"),
+        "mfaEnabled": is_mfa_ready(user),
+        "totpBoundAt": user.get("totpBoundAt"),
         "createdAt": user.get("createdAt"),
         "lastLoginAt": user.get("lastLoginAt"),
     }
@@ -491,9 +506,12 @@ def _legacy_username(email, used):
 
 
 def migrate_auth_schema():
-    """启动时迁移到 v2 认证数据。旧邮箱验证码账号一律变为「待绑定」，需用绑定令牌激活。
+    """启动时迁移到 v3 认证数据（令牌 App / TOTP）。
 
-    幂等：只在 authSchema != 2 时执行。旧账号的邮箱保留为提示，但不会被当作已验证邮箱。
+    * v1（邮箱验证码、无密码）→ 待绑定；
+    * v2（服务器签发 5 位登录令牌）→ 保留密码与账号，但强制清除旧的一次性登录令牌/邀请，
+      所有账号需通过新的 reset/invite 绑定令牌 App 后才能登录（mfaEnabled=false）；
+    * 幂等：只在 authSchema != 3 时执行。
     """
     global EMAIL_CODES
     with LOCK:
@@ -530,6 +548,11 @@ def migrate_auth_schema():
                 user.setdefault("emailVerifiedAt", None)
                 user.setdefault("pendingEmail", "")
                 user.setdefault("lastEmailReminderAt", None)
+            # v2 → v3：旧的服务器签发登录令牌全部失效，账号需重新把令牌 App 绑定到本人
+            user["mfaEnabled"] = False
+            user["totpSecret"] = ""
+            user["totpLastStep"] = None
+            user["totpBoundAt"] = None
         # 兼容旧环境变量：没有用户但配置了 ADMIN_EMAILS 时，只播种「待绑定管理员」，不能直接登录
         if not users and ADMIN_EMAILS:
             for email in sorted(ADMIN_EMAILS):
@@ -539,8 +562,14 @@ def migrate_auth_schema():
                 users.append(seed)
         data["users"] = users
         data["authSchema"] = AUTH_SCHEMA
-        data["authTokens"] = [t for t in (data.get("authTokens") or []) if isinstance(t, dict)]
+        data["authTokens"] = []
+        data["mfaEnrollments"] = []
         save(data)
+        # 旧登录会话全部失效，必须重新用「密码 + 令牌 App 动态码」登录
+        try:
+            save_sessions({})
+        except OSError:
+            pass
         return True
 
 
@@ -573,13 +602,14 @@ def session_user(sid):
     with LOCK:
         data = load()
         user = find_user_by_id(data, uid)
-    if not is_active_user(user):
+    if not is_active_user(user) or not is_mfa_ready(user):
         return None
     return {
         "id": user["id"], "username": user.get("username") or "",
         "role": user.get("role") or "viewer", "email": user.get("email") or "",
         "emailVerified": bool(user.get("emailVerified")), "state": user.get("state"),
         "enabled": user.get("enabled", True) is not False,
+        "mfaEnabled": True,
         "passwordUpdatedAt": user.get("passwordUpdatedAt"),
     }
 
@@ -627,6 +657,7 @@ def me_payload(user, smtp_on, reminder_due=False):
         "role": user.get("role") or "viewer",
         "email": user.get("email") or "",
         "emailVerified": bool(user.get("emailVerified")),
+        "mfaEnabled": is_mfa_ready(user),
         "emailServiceEnabled": bool(smtp_on),
         "emailVerificationRequired": bool(smtp_on and user.get("role") != "admin" and not user.get("emailVerified")),
         "emailReminderDue": bool(reminder_due),
@@ -880,8 +911,8 @@ def _rate_allow(key, limit, window_sec):
 
 
 def token_ttl_for(purpose):
-    return {"login": LOGIN_TOKEN_TTL, "invite": INVITE_TOKEN_TTL,
-            "bootstrap": BOOTSTRAP_TOKEN_TTL, "reset": RESET_TOKEN_TTL}.get(purpose, LOGIN_TOKEN_TTL)
+    return {"invite": INVITE_TOKEN_TTL, "bootstrap": BOOTSTRAP_TOKEN_TTL,
+            "reset": RESET_TOKEN_TTL}.get(purpose, INVITE_TOKEN_TTL)
 
 
 def iso_from_epoch(value):
@@ -917,6 +948,57 @@ def issue_auth_token(data, purpose, user=None):
 
 def consume_token_record(tokens, record_id):
     return [t for t in tokens if t.get("id") != record_id]
+
+
+def _active_enrollments(data, now=None):
+    now = time.time() if now is None else now
+    return [e for e in (data.get("mfaEnrollments") or [])
+            if isinstance(e, dict) and float(e.get("expiresAt") or 0) > now]
+
+
+def create_mfa_enrollment(data, purpose, token_record, user=None, username=""):
+    """为即将绑定的令牌 App 生成新的 TOTP 密钥；密钥只在本次绑定期间待确认。
+
+    同一邀请令牌重复 begin 会作废之前的待确认密钥，防止多个二维码同时有效。
+    """
+    now = time.time()
+    others = [e for e in _active_enrollments(data, now) if e.get("tokenId") != token_record.get("id")]
+    secret = auth.new_totp_secret()
+    account = username or (user.get("username") if user else "") or ""
+    record = {
+        "id": "enr_" + secrets.token_hex(12),
+        "purpose": purpose,
+        "tokenId": token_record.get("id"),
+        "userId": user.get("id") if user else "",
+        "username": account,
+        "secret": secret,
+        "createdAt": now,
+        "expiresAt": min(now + ENROLL_TTL_SEC, int(token_record.get("expiresAt") or 0)),
+    }
+    data["mfaEnrollments"] = others + [record]
+    return record
+
+
+def enrollment_payload(enrollment):
+    """返回扫码绑定所需的公开信息（密钥仅在绑定阶段返回给正在绑定的浏览器）。"""
+    secret = enrollment["secret"]
+    account = enrollment["username"]
+    return {
+        "ok": True,
+        "enrollmentId": enrollment["id"],
+        "mode": enrollment["purpose"],
+        "username": account,
+        "issuer": MFA_ISSUER,
+        "account": account,
+        "secret": secret,
+        "formattedSecret": auth.format_totp_secret(secret),
+        "otpauthUri": auth.totp_uri(MFA_ISSUER, account, secret),
+        "algorithm": "SHA1",
+        "digits": auth.TOTP_DIGITS,
+        "period": auth.TOTP_PERIOD,
+        "expiresAt": iso_from_epoch(enrollment["expiresAt"]),
+        "expiresAtEpoch": enrollment["expiresAt"],
+    }
 
 
 def cookie_sid(handler):
@@ -1030,7 +1112,11 @@ class Handler(BaseHTTPRequestHandler):
             "passwordMin": auth.PASSWORD_MIN,
             "passwordMax": auth.PASSWORD_MAX,
             "tokenDigits": auth.TOKEN_DIGITS,
-            "loginTokenTtlSec": LOGIN_TOKEN_TTL,
+            "enrollTtlSec": ENROLL_TTL_SEC,
+            "mfa": {
+                "type": "totp", "algorithm": "SHA1", "digits": auth.TOTP_DIGITS,
+                "period": auth.TOTP_PERIOD, "issuer": MFA_ISSUER, "window": auth.TOTP_WINDOW,
+            },
         }
 
     # ---------------- GET ----------------
@@ -1161,10 +1247,12 @@ class Handler(BaseHTTPRequestHandler):
 
         # ---- 已下线的旧登录方式 ----
         if parts in (["api", "setup"], ["api", "auth", "request-code"], ["api", "auth", "verify"]):
-            return self._send(410, {"error": "旧版邮箱验证码登录已下线，请使用「令牌 + 密码」登录"})
+            return self._send(410, {"error": "旧版邮箱验证码登录已下线，请使用「令牌 App 动态码 + 密码」登录"})
+        if parts in (["api", "auth", "bootstrap"], ["api", "auth", "bind"]):
+            return self._send(410, {"error": "旧版单步绑定已下线，请升级客户端：先调用对应的 /begin 获取令牌 App 二维码，再调用 /complete 设置密码并提交 6 位动态码"})
 
-        # ---- 首次初始化：首个管理员用绑定令牌设置用户名与密码 ----
-        if parts == ["api", "auth", "bootstrap"]:
+        # ---- 首次初始化第一步：验证管理员绑定邀请码，返回令牌 App 绑定二维码/密钥 ----
+        if parts == ["api", "auth", "bootstrap", "begin"]:
             body = raw_body or {}
             blocked, retry = login_blocked("__bootstrap__", ip)
             if blocked:
@@ -1175,13 +1263,10 @@ class Handler(BaseHTTPRequestHandler):
             username, err = auth.validate_username(body.get("username"))
             if err:
                 return self._send(400, {"error": err})
-            password, err = auth.validate_password(body.get("password"))
-            if err:
-                return self._send(400, {"error": err})
             with LOCK:
                 data = load()
                 if not bootstrap_required(data):
-                    return self._send(409, {"error": "已存在启用的管理员，请直接登录"})
+                    return self._send(409, {"error": "已存在启用的管理员，请直接登录；如遗失令牌 App 请联系服务器管理员重置绑定"})
                 tokens = auth.active_tokens(data.get("authTokens") or [])
                 record = next((t for t in tokens if t.get("purpose") == "bootstrap"
                                and auth.token_matches(t, TOKEN, code)), None)
@@ -1193,7 +1278,53 @@ class Handler(BaseHTTPRequestHandler):
                                and u.get("state") == "pending_bind" and u.get("enabled", True) is not False), None)
                 if taken and taken is not target:
                     return self._send(409, {"error": "该用户名已被使用"})
+                enrollment = create_mfa_enrollment(data, "bootstrap", record, None, username)
+                save(data)
+                payload = enrollment_payload(enrollment)
+            print("[auth] 管理员开始绑定令牌 App: %s" % username, flush=True)
+            return self._send(200, payload)
+
+        # ---- 首次初始化第二步：设置管理员用户名/密码，并验证令牌 App 的 6 位动态码 ----
+        if parts == ["api", "auth", "bootstrap", "complete"]:
+            body = raw_body or {}
+            blocked, retry = login_blocked("__bootstrap__", ip)
+            if blocked:
+                return self._send(429, {"error": "尝试次数过多，请 %d 分钟后再试" % retry})
+            enrollment_id = str(body.get("enrollmentId") or "").strip()
+            if not enrollment_id:
+                return self._send(400, {"error": "请先验证绑定令牌并获取令牌 App 绑定二维码"})
+            totp = auth.normalize_totp_code(body.get("totp") or body.get("totpCode"))
+            if not totp:
+                return self._send(400, {"error": "请输入令牌 App 中的 6 位动态码"})
+            password, err = auth.validate_password(body.get("password"))
+            if err:
+                return self._send(400, {"error": err})
+            with LOCK:
+                data = load()
+                if not bootstrap_required(data):
+                    return self._send(409, {"error": "已存在启用的管理员，请直接登录"})
+                now = time.time()
+                enrollment = next((e for e in _active_enrollments(data, now)
+                                   if e.get("id") == enrollment_id and e.get("purpose") == "bootstrap"), None)
+                if not enrollment:
+                    return self._send(400, {"error": "绑定二维码已过期，请返回上一步重新验证绑定令牌"})
+                tokens = auth.active_tokens(data.get("authTokens") or [], now)
+                record = next((t for t in tokens if t.get("id") == enrollment.get("tokenId")
+                               and t.get("purpose") == "bootstrap"), None)
+                if not record:
+                    return self._send(409, {"error": "绑定令牌已失效，请返回上一步重新开始"})
+                username = enrollment["username"]
+                taken = find_user(data, username)
+                target = next((u for u in data.get("users", []) if u.get("role") == "admin"
+                               and u.get("state") == "pending_bind" and u.get("enabled", True) is not False), None)
+                if taken and taken is not target:
+                    return self._send(409, {"error": "该用户名已被使用，请换一个用户名重新开始"})
+                ok, matched_step = auth.verify_totp(enrollment["secret"], totp)
+                if not ok:
+                    record_login_failure("__bootstrap__", ip)
+                    return self._send(403, {"error": "动态码不正确：请确认手机时间准确，并输入令牌 App 当前显示的 6 位数字"})
                 password_hash = auth.hash_password(password)
+                stamp = now_iso()
                 if target is None:
                     target = build_user({"username": username, "role": "admin"})
                     target["email"] = ""
@@ -1203,19 +1334,24 @@ class Handler(BaseHTTPRequestHandler):
                 target["enabled"] = True
                 target["state"] = "active"
                 target["passwordHash"] = password_hash
-                target["passwordUpdatedAt"] = now_iso()
-                target["lastLoginAt"] = now_iso()
+                target["passwordUpdatedAt"] = stamp
+                target["mfaEnabled"] = True
+                target["totpSecret"] = enrollment["secret"]
+                target["totpLastStep"] = matched_step
+                target["totpBoundAt"] = stamp
+                target["lastLoginAt"] = stamp
                 data["authTokens"] = consume_token_record(tokens, record["id"])
+                data["mfaEnrollments"] = [e for e in data.get("mfaEnrollments", []) if e.get("id") != enrollment_id]
                 save(data)
                 snapshot = dict(target)
             clear_login_failures("__bootstrap__", ip)
             sid = create_session(snapshot)
             smtp_on = email_service_enabled()
-            print("[auth] 管理员初始化完成: %s" % snapshot["username"], flush=True)
+            print("[auth] 管理员初始化并绑定令牌 App 完成: %s" % snapshot["username"], flush=True)
             return self._send_cookie(201, {"ok": True, "user": me_payload(snapshot, smtp_on, False)}, sid)
 
-        # ---- 成员首次绑定 / 无邮箱时的管理员令牌重置密码 ----
-        if parts == ["api", "auth", "bind"]:
+        # ---- 成员首次绑定 / 重置凭据第一步：验证 5 位邀请令牌，生成令牌 App 绑定二维码 ----
+        if parts == ["api", "auth", "bind", "begin"]:
             body = raw_body or {}
             blocked, retry = login_blocked("__bind__", ip)
             if blocked:
@@ -1223,9 +1359,6 @@ class Handler(BaseHTTPRequestHandler):
             code = auth.normalize_token_code(body.get("token"))
             if not code:
                 return self._send(400, {"error": "请输入 5 位数字绑定令牌"})
-            password, err = auth.validate_password(body.get("password"))
-            if err:
-                return self._send(400, {"error": err})
             with LOCK:
                 data = load()
                 tokens = auth.active_tokens(data.get("authTokens") or [])
@@ -1238,48 +1371,99 @@ class Handler(BaseHTTPRequestHandler):
                 purpose = record.get("purpose")
                 if not user or user.get("enabled", True) is False:
                     return self._send(403, {"error": "账号不存在或已停用"})
+                if purpose == "invite" and user.get("state") != "pending_bind":
+                    return self._send(409, {"error": "该账号已完成首次绑定，请直接登录；如遗失令牌 App 请联系管理员重置绑定"})
+                if purpose == "reset" and not is_active_user(user):
+                    return self._send(409, {"error": "账号尚未完成首次绑定，请使用邀请令牌"})
+                enrollment = create_mfa_enrollment(data, purpose, record, user, user.get("username") or "")
+                save(data)
+                payload = enrollment_payload(enrollment)
+            print("[auth] 开始绑定令牌 App: user=%s mode=%s" % (payload["username"], purpose), flush=True)
+            return self._send(200, payload)
+
+        # ---- 成员首次绑定 / 重置凭据第二步：设置密码 + 校验令牌 App 动态码，完成绑定 ----
+        if parts == ["api", "auth", "bind", "complete"]:
+            body = raw_body or {}
+            blocked, retry = login_blocked("__bind__", ip)
+            if blocked:
+                return self._send(429, {"error": "尝试次数过多，请 %d 分钟后再试" % retry})
+            enrollment_id = str(body.get("enrollmentId") or "").strip()
+            if not enrollment_id:
+                return self._send(400, {"error": "请先验证绑定令牌并获取令牌 App 绑定二维码"})
+            totp = auth.normalize_totp_code(body.get("totp") or body.get("totpCode"))
+            if not totp:
+                return self._send(400, {"error": "请输入令牌 App 中的 6 位动态码"})
+            password, err = auth.validate_password(body.get("password"))
+            if err:
+                return self._send(400, {"error": err})
+            with LOCK:
+                data = load()
+                now_ts = time.time()
+                enrollment = next((e for e in _active_enrollments(data, now_ts)
+                                   if e.get("id") == enrollment_id and e.get("purpose") in ("invite", "reset")), None)
+                if not enrollment:
+                    return self._send(400, {"error": "绑定二维码已过期，请返回上一步重新验证绑定令牌"})
+                tokens = auth.active_tokens(data.get("authTokens") or [], now_ts)
+                record = next((t for t in tokens if t.get("id") == enrollment.get("tokenId")
+                               and t.get("purpose") == enrollment.get("purpose")), None)
+                user = find_user_by_id(data, enrollment.get("userId"))
+                purpose = enrollment.get("purpose")
+                if not record or not user or user.get("enabled", True) is False:
+                    return self._send(409, {"error": "绑定令牌已失效或账号不可用，请返回上一步重新开始"})
+                if purpose == "invite" and user.get("state") != "pending_bind":
+                    return self._send(409, {"error": "该账号已完成首次绑定，请直接登录"})
+                if purpose == "reset" and not is_active_user(user):
+                    return self._send(409, {"error": "账号尚未完成首次绑定，请使用邀请令牌"})
+                ok, matched_step = auth.verify_totp(enrollment["secret"], totp)
+                if not ok:
+                    record_login_failure("__bind__", ip)
+                    return self._send(403, {"error": "动态码不正确：请确认手机时间准确，并输入令牌 App 当前显示的 6 位数字"})
                 password_hash = auth.hash_password(password)
+                stamp = now_iso()
+                user["passwordHash"] = password_hash
+                user["passwordUpdatedAt"] = stamp
+                user["mfaEnabled"] = True
+                user["totpSecret"] = enrollment["secret"]
+                user["totpLastStep"] = matched_step
+                user["totpBoundAt"] = stamp
+                # 该账号所有尚未完成的绑定二维码/密钥一并作废
+                data["mfaEnrollments"] = [e for e in data.get("mfaEnrollments", []) if e.get("id") != enrollment_id]
+                uid = user["id"]
                 if purpose == "invite":
-                    if user.get("state") != "pending_bind":
-                        return self._send(409, {"error": "该账号已完成绑定，请直接登录"})
-                    user["passwordHash"] = password_hash
-                    user["passwordUpdatedAt"] = now_iso()
                     user["state"] = "active"
-                    user["lastLoginAt"] = now_iso()
+                    user["lastLoginAt"] = stamp
                     data["authTokens"] = consume_token_record(tokens, record["id"])
                     save(data)
                     snapshot = dict(user)
-                    uid = user["id"]
                 else:
-                    # reset：换新密码、踢掉所有旧会话与未使用令牌，不自动登录
-                    user["passwordHash"] = password_hash
-                    user["passwordUpdatedAt"] = now_iso()
+                    # reset：换新密码 + 重新绑定令牌 App；踢掉所有旧会话与旧邀请，不自动登录
                     data["authTokens"] = [t for t in tokens if t.get("userId") != user["id"]]
+                    data["mfaEnrollments"] = [e for e in data.get("mfaEnrollments", []) if e.get("userId") != user["id"]]
                     save(data)
                     snapshot = None
-                    uid = user["id"]
             clear_login_failures("__bind__", ip)
             if purpose == "invite":
                 sid = create_session(snapshot)
                 smtp_on = email_service_enabled()
-                print("[auth] 成员完成首次绑定: %s" % snapshot.get("username"), flush=True)
+                print("[auth] 成员完成首次绑定并绑定令牌 App: %s" % snapshot.get("username"), flush=True)
                 return self._send_cookie(200, {"ok": True, "kind": "invite", "user": me_payload(snapshot, smtp_on, False)}, sid)
             drop_user_sessions(uid)
-            print("[auth] 通过令牌重置密码成功: uid=%s" % uid, flush=True)
-            return self._send_cookie(200, {"ok": True, "kind": "reset", "message": "密码已重置，请使用令牌 + 密码登录"}, None)
+            print("[auth] 通过绑定令牌重置密码与令牌 App 成功: uid=%s" % uid, flush=True)
+            return self._send_cookie(200, {"ok": True, "kind": "reset", "message": "密码与令牌 App 绑定已重置，请使用新的 6 位动态码 + 新密码登录"}, None)
 
-        # ---- 每次登录：用户名 + 密码 + 5 位一次性令牌（双因素） ----
+        # ---- 每次登录：用户名 + 密码 + 令牌 App 当前 6 位 TOTP 动态码（双因素） ----
         if parts == ["api", "auth", "login"]:
             body = raw_body or {}
             username = auth.normalize_username(body.get("username"))
             password = body.get("password") if isinstance(body.get("password"), str) else ""
-            code = auth.normalize_token_code(body.get("token") or body.get("tokenCode"))
+            code = auth.normalize_totp_code(body.get("totp") or body.get("totpCode") or body.get("token"))
             if not username or not password or not code:
-                return self._send(400, {"error": "请输入用户名、密码和 5 位数字令牌"})
+                return self._send(400, {"error": "请输入用户名、密码和令牌 App 中的 6 位动态码"})
             blocked, retry = login_blocked(username, ip)
             if blocked:
                 return self._send(429, {"error": "尝试次数过多，请 %d 分钟后再试" % retry})
             valid = False
+            mfa_not_bound = False
             snapshot = None
             with LOCK:
                 data = load()
@@ -1288,24 +1472,26 @@ class Handler(BaseHTTPRequestHandler):
                     auth.dummy_password_check(password)
                 else:
                     password_ok = auth.verify_password(password, user.get("passwordHash"))
-                    tokens = auth.active_tokens(data.get("authTokens") or [])
-                    record = next((t for t in tokens if t.get("purpose") == "login"
-                                   and t.get("userId") == user["id"]
-                                   and auth.token_matches(t, TOKEN, code)), None)
-                    if password_ok and record:
-                        user["lastLoginAt"] = now_iso()
-                        data["authTokens"] = consume_token_record(tokens, record["id"])
-                        save(data)
-                        snapshot = dict(user)
-                        valid = True
+                    if password_ok and not is_mfa_ready(user):
+                        mfa_not_bound = True
+                    elif password_ok:
+                        ok, matched_step = auth.verify_totp(user.get("totpSecret") or "", code, user.get("totpLastStep"))
+                        if ok:
+                            user["lastLoginAt"] = now_iso()
+                            user["totpLastStep"] = matched_step
+                            save(data)
+                            snapshot = dict(user)
+                            valid = True
+            if mfa_not_bound:
+                return self._send(409, {"error": "该账号尚未绑定令牌 App，请使用「首次绑定 / 重置令牌 App」完成绑定", "code": "MFA_NOT_BOUND"})
             if not valid:
                 record_login_failure(username, ip)
                 print("[auth] 登录失败 user=%s ip=%s" % (username[:40], ip), flush=True)
-                return self._send(401, {"error": "用户名、密码或令牌不正确"})
+                return self._send(401, {"error": "用户名、密码或令牌 App 动态码不正确"})
             clear_login_failures(username, ip)
             sid = create_session(snapshot)
             smtp_on = email_service_enabled()
-            print("[auth] 登录成功 user=%s role=%s" % (snapshot["username"], snapshot.get("role")), flush=True)
+            print("[auth] 登录成功 user=%s role=%s mfa=totp" % (snapshot["username"], snapshot.get("role")), flush=True)
             return self._send_cookie(200, {"ok": True, "user": me_payload(snapshot, smtp_on, False)}, sid)
 
         if parts == ["api", "auth", "logout"]:
@@ -1362,7 +1548,7 @@ class Handler(BaseHTTPRequestHandler):
                 save(data)
             drop_user_sessions(snapshot["id"])
             print("[auth] 邮箱验证重置密码成功: %s" % snapshot["username"], flush=True)
-            return self._send_cookie(200, {"ok": True, "message": "密码已重置，请使用令牌 + 密码登录"}, None)
+            return self._send_cookie(200, {"ok": True, "message": "密码已重置，旧会话已失效；请用令牌 App 当前动态码 + 新密码重新登录"}, None)
 
         # ---- 绑定并验证邮箱（需要已登录会话） ----
         if parts == ["api", "auth", "email", "request"]:
@@ -1444,8 +1630,10 @@ class Handler(BaseHTTPRequestHandler):
                 current = self._user()
             body = raw_body or {}
             purpose = str(body.get("purpose") or "").strip().lower()
+            if purpose == "login":
+                return self._send(400, {"error": "登录动态码由已绑定的令牌 App 本地生成，服务器不再签发登录令牌；这里只签发 5 位一次性绑定邀请"})
             if purpose not in auth.TOKEN_PURPOSES:
-                return self._send(400, {"error": "未知的令牌用途"})
+                return self._send(400, {"error": "未知的令牌用途（仅支持 bootstrap / invite / reset 一次性绑定邀请）"})
             username = auth.normalize_username(body.get("username"))
             smtp_on = email_service_enabled()
             with LOCK:
@@ -1464,14 +1652,14 @@ class Handler(BaseHTTPRequestHandler):
                         return self._send(404, {"error": "用户不存在"})
                     if purpose == "invite":
                         if target.get("state") != "pending_bind":
-                            return self._send(409, {"error": "该账号已完成绑定，请签发登录令牌"})
+                            return self._send(409, {"error": "该账号已完成首次绑定；如遗失令牌 App，请管理员签发重置令牌重新绑定"})
                         if target.get("enabled", True) is False:
                             return self._send(409, {"error": "账号已停用"})
                     else:
                         if not is_active_user(target):
                             return self._send(409, {"error": "账号尚未完成绑定"})
                     if purpose == "reset" and not service and smtp_on:
-                        return self._send(400, {"error": "邮箱服务已开启，请让成员通过绑定邮箱验证重置密码"})
+                        return self._send(400, {"error": "邮箱服务已开启；重置令牌 App 属于紧急找回，只能由服务器管理员用令牌工具签发"})
                 record, code = issue_auth_token(data, purpose, target)
                 save(data)
                 uname = target.get("username") if target else ""
@@ -1648,7 +1836,7 @@ if __name__ == "__main__":
     print("status-api :%d data=%s token=%s version=%s" % (port, DATA, "set" if TOKEN else "MISSING", APP_VERSION), flush=True)
     try:
         if migrate_auth_schema():
-            print("[auth] 已迁移到 v2 认证数据（旧账号需用绑定令牌激活）", flush=True)
+            print("[auth] 已迁移到 v3 认证数据（令牌 App / TOTP；旧会话与服务器签发登录令牌已失效，账号需重新绑定 App）", flush=True)
     except Exception as exc:
         print("[auth] schema migration failed: %r" % (exc,), flush=True)
     if not TOKEN:

@@ -23,6 +23,7 @@ Copyright (C) 2026 balareshe（摆烂人生）
 | Vue（vuejs/core） | 后台管理界面 | MIT |
 | Vue Router（vuejs/router） | 后台路由 | MIT |
 | Vite（vitejs/vite） | 后台构建工具 | MIT |
+| qrcode（soldair/node-qrcode） | 后台把 TOTP otpauth URI 渲染为令牌 App 绑定二维码 | MIT |
 
 镜像中使用的 Python 官方镜像、Alpine 基础镜像遵循其各自许可证。
 以上组件的许可证与本项目许可证互不影响；分发时请一并保留其许可证声明。

@@ -71,7 +71,7 @@ function onSwitch(mode) {
 }
 
 function onResetDone(message) {
-  authNotice.value = message || "密码已重置，请使用令牌 + 密码登录";
+  authNotice.value = message || "密码与令牌 App 绑定已重置，请使用新的 6 位动态码 + 新密码登录";
   authMode.value = "login";
 }
 

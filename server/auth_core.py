@@ -5,7 +5,9 @@
 包含：
   * 用户名与密码策略校验（密码 30–128 位，必须含英文大小写与数字）
   * scrypt 加盐密码哈希
-  * 5 位数字一次性令牌的生成与「带服务端密钥」的摘要校验
+  * 5 位数字一次性「绑定邀请」令牌的生成与带服务端密钥的摘要校验
+  * 标准 TOTP（RFC 6238，HMAC-SHA1 / 30 秒 / 6 位）供 Google Authenticator、
+    Microsoft Authenticator、1Password 等令牌 App 绑定；含一次性使用防重放
 
 令牌明文只在签发时返回一次；status-data.json 里只保存摘要（HMAC-SHA256，
 密钥由 ADMIN_TOKEN 派生），因此即使数据文件泄露也不能离线穷举 5 位码。
@@ -16,7 +18,9 @@ import hmac
 import os
 import re
 import secrets
+import struct
 import time
+from urllib.parse import quote, urlencode
 
 USERNAME_MIN = 3
 USERNAME_MAX = 32
@@ -28,9 +32,15 @@ PASSWORD_RULE_TEXT = "密码需为 30–128 个字符，且同时包含英文大
 
 TOKEN_DIGITS = 5
 TOKEN_RE = re.compile(r"^\d{5}$")
-TOKEN_PURPOSES = ("bootstrap", "invite", "login", "reset")
-# 适用于「只输入令牌即可定位账号」的绑定类令牌
+# 仅用于首次绑定 / 重新绑定令牌 App 的短时邀请码；日常登录不再由服务器签发令牌
+TOKEN_PURPOSES = ("bootstrap", "invite", "reset")
 BIND_PURPOSES = ("bootstrap", "invite", "reset")
+
+# ---- 令牌 App（TOTP）参数：采用 App 通用标准，不自造 5 位非标算法 ----
+TOTP_DIGITS = 6
+TOTP_PERIOD = 30
+TOTP_WINDOW = 1            # 允许前后各 1 个时间步，容忍最多约 ±30 秒时钟偏差
+TOTP_ISSUER = "Watchpost"
 
 EMAIL_RE = re.compile(
     r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
@@ -212,3 +222,84 @@ def email_code_digest(server_secret, purpose, subject, salt, code):
     """邮箱验证码摘要（仅存内存）；同样用服务端密钥做 HMAC。"""
     msg = ("wpmail1|%s|%s|%s|%s" % (purpose, subject, salt, code)).encode("utf-8")
     return hmac.new(_token_key(server_secret), msg, hashlib.sha256).hexdigest()
+
+
+# ---------------- 令牌 App：标准 TOTP（RFC 6238） ----------------
+
+def new_totp_secret():
+    """生成 160 bit 随机共享密钥，Base32（无填充）供令牌 App 导入。"""
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+
+def normalize_totp_secret(secret):
+    """去掉界面分组空格/连字符、转大写并补回 Base32 填充。"""
+    raw = re.sub(r"[\s-]+", "", str(secret or "")).upper()
+    return raw + "=" * (-len(raw) % 8) if raw else ""
+
+
+def format_totp_secret(secret):
+    """给手动输入用的 4 位分组展示（不是秘密本身的另一种编码）。"""
+    raw = str(secret or "").replace(" ", "").upper()
+    return " ".join(raw[i:i + 4] for i in range(0, len(raw), 4))
+
+
+def _totp_key(secret):
+    try:
+        return base64.b32decode(normalize_totp_secret(secret), casefold=True)
+    except (ValueError, TypeError):
+        return b""
+
+
+def totp_at(secret, for_time=None, period=TOTP_PERIOD, digits=TOTP_DIGITS):
+    """计算指定时刻的 TOTP（默认 SHA1，兼容主流令牌 App）。"""
+    key = _totp_key(secret)
+    if not key:
+        return ""
+    moment = time.time() if for_time is None else float(for_time)
+    counter = int(moment // max(1, int(period)))
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    binary = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return str(binary % (10 ** int(digits))).zfill(int(digits))
+
+
+def normalize_totp_code(value, digits=TOTP_DIGITS):
+    text = re.sub(r"\s+", "", str(value or ""))
+    return text if len(text) == int(digits) and text.isdigit() else ""
+
+
+def verify_totp(secret, code, last_step=None, now=None, window=TOTP_WINDOW,
+                period=TOTP_PERIOD, digits=TOTP_DIGITS):
+    """校验令牌 App 动态码，返回 (ok, matched_step)。
+
+    * 允许 ±window 个时间步的时钟偏差；
+    * 同一个时间步（或更早的）只能成功使用一次：成功后调用方必须把 matched_step
+      保存为该用户的 last_step，重放同一动态码会失败。
+    """
+    clean = normalize_totp_code(code, digits)
+    if not clean or not _totp_key(secret):
+        return False, None
+    moment = time.time() if now is None else float(now)
+    current = int(moment // max(1, int(period)))
+    try:
+        used = int(last_step) if last_step is not None and last_step != "" else -1
+    except (TypeError, ValueError):
+        used = -1
+    for delta in range(-int(window), int(window) + 1):
+        step = current + delta
+        if step < 0 or step <= used:
+            continue
+        expected = totp_at(secret, for_time=step * int(period), period=period, digits=digits)
+        if expected and hmac.compare_digest(expected, clean):
+            return True, step
+    return False, None
+
+
+def totp_uri(issuer, account, secret, period=TOTP_PERIOD, digits=TOTP_DIGITS):
+    """生成 otpauth:// URI，供 App 扫码绑定。"""
+    issuer = str(issuer or TOTP_ISSUER).strip() or TOTP_ISSUER
+    account = str(account or "").strip()
+    label = quote("%s:%s" % (issuer, account), safe="")
+    query = urlencode({"secret": str(secret or ""), "issuer": issuer, "algorithm": "SHA1",
+                       "digits": int(digits), "period": int(period)})
+    return "otpauth://totp/%s?%s" % (label, query)
