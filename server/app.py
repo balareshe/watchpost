@@ -353,6 +353,7 @@ def build_user(body):
         "state": "pending_bind",
         "name": text(body.get("name"), 40),
         "role": body.get("role") if body.get("role") in ROLES else "viewer",
+        "managedNodes": normalize_node_ids(body.get("managedNodeIds") if "managedNodeIds" in body else body.get("managedNodes")),
         "enabled": body.get("enabled", True) is not False,
         "createdAt": now_iso(),
         "lastLoginAt": None,
@@ -487,12 +488,52 @@ def is_active_admin(user):
     return bool(is_active_user(user) and user.get("role") == "admin")
 
 
+def normalize_node_ids(value, valid_ids=None):
+    """规范化“可管理节点”列表；valid_ids 非空时拒绝不存在的节点。"""
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("节点权限必须是节点 ID 列表")
+    out = []
+    for raw in value:
+        nid = str(raw or "").strip()
+        if not nid or len(nid) > 80:
+            continue
+        if valid_ids is not None and nid not in valid_ids:
+            raise ValueError("包含不存在的节点：%s" % nid[:80])
+        if nid not in out:
+            out.append(nid)
+        if len(out) > 500:
+            raise ValueError("节点权限数量过多")
+    return out
+
+
+def node_scope_for(user):
+    """返回 (all_nodes, ids)。管理员或旧数据未设置 managedNodes(None) 视为全部节点；
+    新成员默认显式 [] 表示尚未分配；显式列表表示仅可管理/显示这些节点。"""
+    if not user or user.get("role") == "admin":
+        return True, []
+    # session_user / public_user 快照使用展开后的 allNodes + managedNodeIds 字段。
+    if "managedNodes" not in user and "allNodes" in user:
+        return bool(user.get("allNodes")), normalize_node_ids(user.get("managedNodeIds") or [])
+    raw = user.get("managedNodes", None)
+    if raw is None:
+        return True, []
+    return False, normalize_node_ids(raw)
+
+
+def can_manage_node(user, node_id):
+    all_nodes, ids = node_scope_for(user)
+    return bool(all_nodes or str(node_id) in ids)
+
+
 def bootstrap_required(data):
     return not any(is_active_admin(u) for u in data.get("users", []))
 
 
 def public_user(user):
     """给 API / 管理台的用户视图：绝不包含密码哈希、令牌、验证码或 pendingEmail 明细。"""
+    all_nodes, managed_ids = node_scope_for(user)
     return {
         "id": user.get("id"),
         "username": user.get("username") or "",
@@ -509,6 +550,8 @@ def public_user(user):
         "totpBoundAt": user.get("totpBoundAt"),
         "createdAt": user.get("createdAt"),
         "lastLoginAt": user.get("lastLoginAt"),
+        "allNodes": all_nodes,
+        "managedNodeIds": managed_ids,
     }
 
 
@@ -640,6 +683,7 @@ def session_user(sid):
         user = find_user_by_id(data, uid)
     if not is_active_user(user) or not is_mfa_ready(user):
         return None
+    all_nodes, managed_ids = node_scope_for(user)
     return {
         "id": user["id"], "username": user.get("username") or "",
         "role": user.get("role") or "viewer", "email": user.get("email") or "",
@@ -647,6 +691,8 @@ def session_user(sid):
         "enabled": user.get("enabled", True) is not False,
         "mfaEnabled": True,
         "passwordUpdatedAt": user.get("passwordUpdatedAt"),
+        "allNodes": all_nodes,
+        "managedNodeIds": managed_ids,
     }
 
 
@@ -686,6 +732,7 @@ def email_ready(user, smtp_on=None):
 
 
 def me_payload(user, smtp_on, reminder_due=False):
+    all_nodes, managed_ids = node_scope_for(user)
     return {
         "id": user["id"],
         "username": user.get("username") or "",
@@ -697,6 +744,8 @@ def me_payload(user, smtp_on, reminder_due=False):
         "emailServiceEnabled": bool(smtp_on),
         "emailVerificationRequired": bool(smtp_on and user.get("role") != "admin" and not user.get("emailVerified")),
         "emailReminderDue": bool(reminder_due),
+        "allNodes": all_nodes,
+        "managedNodeIds": managed_ids,
     }
 
 def resolve_smtp():
@@ -1216,9 +1265,19 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 data = load()
             items = data[parts[1]]
-            # 节点地址不对匿名暴露：只有已登录/服务令牌能拿到 url
-            if parts[1] == "nodes" and not self._authorized("read"):
-                items = [{k: v for k, v in node.items() if k != "url"} for node in items]
+            if parts[1] == "nodes":
+                # 匿名：看到公开节点列表但拿不到 URL；管理员/旧版不受限账号：全部；
+                # 明确分配了节点的非管理员：只返回其权限范围内的节点（供后台节点页/概览显示）。
+                if self._service_ok():
+                    pass
+                elif not self._authorized("read"):
+                    items = [{k: v for k, v in node.items() if k != "url"} for node in items]
+                else:
+                    me = self._user()
+                    all_nodes, allowed_ids = node_scope_for(me)
+                    if not all_nodes:
+                        allowed = set(allowed_ids)
+                        items = [node for node in items if str(node.get("id")) in allowed]
             return self._send(200, {parts[1]: items})
         self._send(404, {"error": "not found"})
 
@@ -1755,6 +1814,10 @@ class Handler(BaseHTTPRequestHandler):
                 data = load()
                 try:
                     user = build_user(body)
+                    valid_node_ids = {str(node.get("id")) for node in data.get("nodes", []) if node.get("id")}
+                    if "managedNodeIds" in body or "managedNodes" in body:
+                        given = body.get("managedNodeIds") if "managedNodeIds" in body else body.get("managedNodes")
+                        user["managedNodes"] = normalize_node_ids(given, valid_node_ids)
                 except ValueError as exc:
                     return self._send(400, {"error": str(exc)})
                 if find_user(data, user["username"]):
@@ -1772,11 +1835,14 @@ class Handler(BaseHTTPRequestHandler):
             print("[users] 新建待绑定成员: %s role=%s" % (out["username"], out["role"]), flush=True)
             return self._send(201, {"user": out, "invite": invite})
 
+        node_actor = None if self._service_ok() else self._user()
         with LOCK:
             data = load()
             # 新建（事件/公告/维护/节点）
             if len(parts) == 2 and parts[0] == "api" and parts[1] in COLLECTIONS:
                 name = parts[1]
+                if name == "nodes" and node_actor is not None and not node_scope_for(node_actor)[0]:
+                    return self._send(403, {"error": "当前账号仅可管理被分配的节点，不能新增节点"})
                 item = BUILDERS[name](body)
                 data[name].insert(0, item)
                 save(data)
@@ -1822,11 +1888,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"error": "invalid json"})
         name = parts[1]
         revoke_uid = None
+        node_actor = None if self._service_ok() else self._user()
         with LOCK:
             data = load()
             item = next((i for i in data[name] if i.get("id") == parts[2]), None)
             if not item:
                 return self._send(404, {"error": "not found"})
+            if name == "nodes" and node_actor is not None and not can_manage_node(node_actor, item.get("id")):
+                return self._send(403, {"error": "无权管理该节点：仅可操作分配给当前账号的节点"})
             if name == "users":
                 if "role" in body:
                     if body["role"] not in ROLES:
@@ -1851,11 +1920,20 @@ class Handler(BaseHTTPRequestHandler):
                     others = [u for u in data["users"] if u is not item and is_active_admin(u)]
                     if not others:
                         return self._send(400, {"error": "必须保留至少一个启用的管理员"})
+                if was_admin and new_role != "admin" and "managedNodes" not in item:
+                    # 管理员降级后不继承“旧版全部节点”通配权限，默认无节点权限，除非同时显式分配。
+                    item["managedNodes"] = []
                 item["role"] = new_role
                 if "enabled" in body:
                     item["enabled"] = new_enabled
                 if "name" in body:
                     item["name"] = text(body["name"], 40)
+                if "managedNodeIds" in body:
+                    valid_node_ids = {str(node.get("id")) for node in data.get("nodes", []) if node.get("id")}
+                    try:
+                        item["managedNodes"] = normalize_node_ids(body.get("managedNodeIds"), valid_node_ids)
+                    except ValueError as exc:
+                        return self._send(400, {"error": str(exc)})
                 if item.get("enabled", True) is False:
                     data["authTokens"] = [t for t in data.get("authTokens", []) if t.get("userId") != item["id"]]
                     revoke_uid = item["id"]
@@ -1881,9 +1959,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, {"error": "not found"})
         name = parts[1]
         gone_uid = None
+        node_actor = None if self._service_ok() else self._user()
         with LOCK:
             data = load()
             removed = [i for i in data[name] if i.get("id") == parts[2]]
+            if name == "nodes" and removed and node_actor is not None and not can_manage_node(node_actor, parts[2]):
+                return self._send(403, {"error": "无权删除该节点：仅可操作分配给当前账号的节点"})
             if name == "users" and removed:
                 target = removed[0]
                 if is_active_admin(target) and not any(u is not target and is_active_admin(u) for u in data["users"]):
@@ -1892,6 +1973,11 @@ class Handler(BaseHTTPRequestHandler):
                 data["authTokens"] = [t for t in data.get("authTokens", []) if t.get("userId") != gone_uid]
             before = len(data[name])
             data[name] = [i for i in data[name] if i.get("id") != parts[2]]
+            if name == "nodes":
+                # 删除节点后同步收回所有非管理员显式分配，避免残留失效引用。
+                for account in data.get("users", []):
+                    if isinstance(account.get("managedNodes"), list) and parts[2] in account["managedNodes"]:
+                        account["managedNodes"] = [nid for nid in account["managedNodes"] if nid != parts[2]]
             save(data)
             deleted = before - len(data[name])
         if gone_uid:

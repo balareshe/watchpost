@@ -14,6 +14,8 @@ export const session = reactive({
   emailServiceEnabled: false,
   emailVerificationRequired: false,
   emailReminderDue: false,
+  allNodes: false,
+  managedNodeIds: [],
   role: "",
   ready: false,
   authed: false
@@ -35,6 +37,8 @@ function applyMe(me) {
   session.emailServiceEnabled = !!me.emailServiceEnabled;
   session.emailVerificationRequired = !!me.emailVerificationRequired;
   session.emailReminderDue = !!me.emailReminderDue;
+  session.allNodes = !!me.allNodes;
+  session.managedNodeIds = Array.isArray(me.managedNodeIds) ? me.managedNodeIds.map(String) : [];
   session.role = me.role || "viewer";
   session.authed = true;
 }
@@ -49,6 +53,8 @@ export function resetSession() {
   session.emailServiceEnabled = false;
   session.emailVerificationRequired = false;
   session.emailReminderDue = false;
+  session.allNodes = false;
+  session.managedNodeIds = [];
   session.role = "";
   session.authed = false;
 }
@@ -85,5 +91,9 @@ export const canWrite = () => session.role === "admin" || session.role === "main
 
 /** 只读：只能看概览 */
 export const isViewer = () => session.role === "viewer";
+
+/** 节点范围：管理员或旧版未限制账号可管理全部节点；其余仅能管理显式分配的节点。 */
+export const hasAllNodes = () => session.role === "admin" || !!session.allNodes;
+export const canManageNode = (id) => hasAllNodes() || session.managedNodeIds.includes(String(id));
 
 export const roleLabel = (role) => ROLE_LABEL[role] || role;

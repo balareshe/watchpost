@@ -1,7 +1,7 @@
 <script setup>
 import { ref, onMounted } from "vue";
 import { get, post, patch, del } from "../api";
-import { canWrite } from "../store";
+import { canWrite, hasAllNodes } from "../store";
 
 const list = ref([]);
 const loaded = ref(false);
@@ -92,11 +92,12 @@ onMounted(load);
 <template>
   <div class="page-head">
     <h1>节点与排序</h1>
-    <span>内置节点由 Gatus 探测；自定义节点由监控端探测</span>
+    <span>{{ hasAllNodes() ? "内置节点由 Gatus 探测；自定义节点由监控端探测" : "仅显示授权给你的节点 · 可进行授权范围内的操作" }}</span>
   </div>
 
   <div class="card">
     <h2>显示顺序</h2>
+    <p v-if="canWrite() && !hasAllNodes()" class="field-hint">当前账号仅被授权管理部分节点：可调整顺序、慢阈值或删除授权节点，不能新增节点。节点分配由管理员在「用户」页设置。</p>
     <p v-if="!loaded" class="empty">加载中…</p>
     <p v-else-if="!list.length" class="empty">暂无监控节点。可在下方添加自定义节点，或在 Gatus 配置中添加端点。</p>
     <div v-for="(n, i) in list" :key="n.id" class="item">
@@ -125,7 +126,7 @@ onMounted(load);
     </div>
   </div>
 
-  <div v-if="canWrite()" class="card">
+  <div v-if="canWrite() && hasAllNodes()" class="card">
     <h2>添加节点</h2>
     <div class="row2">
       <div><label>节点名称</label><input v-model="form.name" type="text" placeholder="例如：节气画廊" /></div>

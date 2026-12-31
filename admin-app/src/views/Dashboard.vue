@@ -1,6 +1,7 @@
 <script setup>
 import { ref, onMounted, computed } from "vue";
 import { get, fmt, STATUS_LABEL } from "../api";
+import { hasAllNodes } from "../store";
 
 const loading = ref(true);
 const updatedAt = ref("");
@@ -39,13 +40,15 @@ async function load() {
     safe(get("/api/nodes"))
   ]);
 
-  const list = (Array.isArray(gatus) ? gatus : []).map((e) => {
+  const scoped = !hasAllNodes();
+  const allowedNames = new Set(((nodesCfg || {}).nodes || []).map((n) => n.name));
+  const list = (Array.isArray(gatus) ? gatus : []).filter((e) => !scoped || allowedNames.has(e.name)).map((e) => {
     const results = e.results || [];
     const last = results[results.length - 1];
     return { name: e.name, ok: !!(last && last.success), ms: last ? Math.round(last.duration / 1e6) : null };
   });
 
-  const custom = ((nodesLive || {}).nodes || []).map((n) => ({
+  const custom = ((nodesLive || {}).nodes || []).filter((n) => !scoped || allowedNames.has(n.name)).map((n) => ({
     name: n.name,
     ok: !!n.ok,
     ms: n.ms,
@@ -83,7 +86,7 @@ onMounted(load);
 <template>
   <div class="page-head">
     <h1>概览</h1>
-    <span v-if="updatedAt">更新于 {{ updatedAt }}</span>
+    <span v-if="updatedAt">{{ hasAllNodes() ? "" : "仅显示授权给你的节点 · " }}更新于 {{ updatedAt }}</span>
   </div>
 
   <div class="stats">

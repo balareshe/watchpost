@@ -1,5 +1,7 @@
 # Watchpost 交接文档
 
+> **v0.8.0 用户级节点权限**：`users[].managedNodes`（缺失/null=旧版全部节点；显式数组=仅这些节点ID；管理员始终全部）。后端 `/api/nodes` GET 对受限用户过滤、POST新增仅全部节点权限、PATCH/DELETE逐节点强制检查；节点删除自动清引用；`/api/auth/me`与public_user输出allNodes/managedNodeIds。前端用户页节点权限弹窗、节点页仅授权操作且隐藏新增、概览只过滤显示。公开前台保持公开。详见 [docs/NODE_PERMISSIONS.md](docs/NODE_PERMISSIONS.md)。
+>
 > **v0.7.0 记录保留 90 天自动清理**：Gatus 原始结果/条件/事件/uptime 超过90天由 collector 自动删除；新增 `watchpost_daily_uptime` 日归档补足 Gatus uptime 仅约30天，`status.json` 的 days/dayEndpoints 读归档；自定义节点每日记录 `state/nodes-history.json` 保留90天；status-api 后台每6小时清理已恢复超90天工单。**无任何手动清理按钮/API**；未恢复工单与业务配置不删。详见 [docs/RETENTION.md](docs/RETENTION.md)。
 >
 > **v0.6.0 零默认监控节点**：新安装与默认 Gatus 配置不再启用任何探针/演示目标（原本地自检「状态页入口/业务接口/探针引擎」全部移除）。Gatus 至少需要一个 endpoint 才能启动，故仅保留禁用的内部占位项 `__watchpost_internal_placeholder`；状态页/后台概览/节点页增加真实空状态。`tests/test_clean_install.py` 防回归。
@@ -59,6 +61,8 @@
 | `server/retention.py` | 90天自动保留：Gatus日归档/超期清理、已恢复工单清理、自定义节点日记录工具 | 记录保留 |
 | `docs/RETENTION.md` | 保留范围/触发周期/为什么需日归档/容量/无手动清理/测试 | 记录保留维护 |
 | `tests/test_retention.py` | 90天边界清理、归档增量覆盖、collector真实输出、工单清理、自定义节点历史5项 | CI backend |
+| `docs/NODE_PERMISSIONS.md` | v0.8 用户级节点权限模型、后端强制矩阵、界面、测试 | 节点权限维护 |
+| `tests/test_node_permissions.py` | 真实HTTP集成3项：读取/me范围、操作强制、分配/回收/删除清理/角色优先 | CI backend |
 | `server/update_worker.py` | 自动更新 worker：备份→fetch→ff-only merge→重启运行时→健康校验→失败 reset --hard 回滚 | 自动应用 |
 | `docs/UPDATE.md` | v0.5 系统更新入口/API/worker 阶段/备份回滚/边界/测试 | 系统更新维护 |
 | `tests/test_updater.py` | 检测逻辑单测 + Windows 临时 git/裸远端/假健康服务真 worker 成功/回滚/远端推进集成测试 | CI backend |
@@ -316,6 +320,16 @@ sh deploy/verify.sh <域名>                         # 分组逐项验收
 - token_tool.py 更新为绑定邀请工具：bootstrap/invite/reset/status；保留 login 子命令只为打印弃用提示返回2；输出「绑定邀请码（5位）」并指导扫码+动态码。compose 移除 LOGIN_TOKEN_TTL，新增 MFA_ENROLL_TTL/MFA_ISSUER；.env.example/native start脚本同步。verify.sh 旧的 v0.2 策略检查仍能通过（tokenDigits5/password）；发布后建议扩展检查 mfa digits6。
 - 测试：test_auth_core.py 原 TokenTests 第一个测试改 invite；新增 test_login_purpose_removed；TotpTests 5项含 RFC 8位/默认6位、密钥生成/格式化/otpauth URI、±窗口/重放/下步成功/错误码。全仓 unittest 45 项全绿（v0.3 39 + 新增 TOTP/邀请用途/流程测试 6）。
 - 本机 v0.3→v0.4 升级需一次 CLI reset admin 后真实浏览器扫码绑定+登录验证；自动化测试用 auth_core.totp_at 模拟令牌 App 当前/下一步动态码。测试完应恢复 admin 到未绑定 mfa 状态或明确留出可绑定路径，不能把只存在测试脚本里的 secret 留在正式绑定。最终交付让用户自己扫码。
+
+### v0.8.0 用户级节点权限（2026-12-31）
+
+- 需求：「加一个用户功能，指定哪个用户可以管理哪个节点，并对该节点进行操作和显示」。口径：后台节点管理与概览显示按用户授权；公开状态页仍公开；事件/公告/维护等模块仍按原角色全局权限。当前可分配对象为 `data.nodes` 中节点（节点页/API的节点列表）。
+- 数据/函数：`users[].managedNodes` 可选；缺失/null=旧版全部节点后向兼容；显式list=仅这些节点ID；新 `build_user` 默认显式[]未分配。`normalize_node_ids(value,valid_ids=None)`去重/最多500/指定valid拒绝不存在；`node_scope_for(user)`兼容原始user(managedNodes)与session/public快照(allNodes+managedNodeIds)，admin优先全部；`can_manage_node`. `public_user`与`me_payload`增加allNodes/managedNodeIds；`session_user`快照也带，每次请求回查用户最新记录即时生效。降级admin若无managedNodes默认写[]避免继承通配全部。
+- 后端强制：GET /api/nodes匿名仍剥离url；服务/admin/旧版all见全部；受限登录用户仅见id在allowed的节点（URL可见给授权管理）。POST /api/nodes 在标准write鉴权后，node_actor在锁外取（避免session_user再取LOCK死锁），受限非admin返回403不能新增。PATCH /api/nodes/:id 锁内item找到后node_actor范围检查否则403；DELETE同样且删除成功后清理所有users显式managedNodes中该id。POST /api/users可带managedNodeIds验证；PATCH /api/users/:id managedNodeIds验证保存（仅admin）。服务令牌不受用户范围限制。注意node_scope_for需要识别session快照，首版测试发现flattened快照无raw managedNodes导致误当all，已修复并回归。
+- 前端 store.js session加allNodes/managedNodeIds，applyMe/reset；hasAllNodes()、canManageNode(id)。Dashboard.vue非allNodes时用 `/api/nodes`返回的授权节点名集合过滤Gatus rows和custom live rows，统计只看可见，页头提示仅显示授权节点。Nodes.vue头部按范围文案、受限维护人员可对可见节点用现有上移/下移/慢阈值/删除操作但隐藏「添加节点」卡片并提示；viewer仍不能进节点页。Users.vue load并行users+nodes；列表每用户显示「可管理节点」：admin全部、旧版allNodes全部可收窄、显式显示node-chip名称、空未分配并区分viewer只读；按钮配置可管理/可见节点打开 modal 复选列表（名称/内置自定义/启用/ID，全选当前/清空/已选数量），保存PATCH managedNodeIds，不存在名称显示已不存在。新用户默认未分配提示管理员点击配置。role下拉说明更新。style.css新增node-scope-row/scope-label/node-chip/scope-edit/perm-card/perm-tools/perm-list/perm-option/perm-copy/perm-actions等。重建web/admin最终待记录。
+- 测试新增tests/test_node_permissions.py 3项真实HTTP：临时DATA+sessions+随机端口启动server/app.py，用户admin/显式n1维护alice/旧版无字段维护bob/显式n2只读carol/默认[]维护dave。①匿名GET nodes无url，alice仅n1带url,bob全,carol仅n2,dave空,admin/服务全；me和users allNodes/ids正确；alice访问users403。②alice改n1成功、改n2/删n2/新增节点403；bob旧版可改n2；dave改/新增403；carol写403；admin新增节点、服务改新节点200。③分配n2立即生效me更新；未知id400原范围不变；删n1自动移出alice列表且再改404；bob可显式收窄；POST eve带managedNodeIds成功，非法400；alice升admin后全部权限恢复。全仓总69项。
+- 文档/版本：新增docs/NODE_PERMISSIONS.md，README顶部/导航、USAGE节点与用户角色说明、HANDOVER本记录；版本0.8.0（VERSION/server.VERSION/admin package+lock/.env.example/本地watchpost\.env）。admin重新构建最终assets `web/admin/assets/index-iVKbe-XJ.css`（40.16kB）与 `index-B3cKydp6.js`（243.87kB），index.html规范化LF。全仓69项测试实测OK，py_compile/app.js/diff-check通过。
+- 本机v0.8.0真实验收：临时备份data/sessions/state/generated后，用真实CLI reset+TOTP临时登录admin创建两个真实自定义节点（主站门户、支付 API）与维护人员nodeops，watcher真实生成两项live；Chrome159/CDP用管理员「用户」页确认nodeops初始仅显示主站门户chip，打开节点权限弹窗看到2项、仅主站门户勾选；UI勾选支付API保存→后端ops GET nodes立刻2项，再UI取消支付API保存→仅主站门户。切换nodeops会话：概览只显示主站门户/监控节点1/页头仅显示授权给你的节点，不含支付API；节点页只列主站门户、显示受限说明、有慢阈值/删除操作、无添加节点卡片；通过UI把授权节点慢阈值改750并成功reload显示慢阈值750ms。浏览器内实测ops GET /api/nodes仅[主站门户]，PATCH/DELETE未授权支付API→403、POST新增→403，me role=maintainer/allNodes=false/managedNodeIds=[n1]。仅有的3条浏览器403网络日志是脚本故意越权guards的预期响应，无JS异常；截图为真实状态但测试数据随后全部恢复。最终恢复原始data/sessions/state/generated并重启：health0.8.0、nodes0/users1、admin原mfaEnabled=true/sessions163字节、watcher nodes-history空、web nodes空、run仅pids.json。预览previews/node-permissions-admin-users.png、node-permissions-modal.png、node-permissions-ops-dashboard.png、node-permissions-ops-nodes.png保留。
 
 ### v0.7.0 记录保留90天与后台自动清理（2026-12-31）
 

@@ -1219,6 +1219,124 @@ select:disabled {
   font-size: 12.5px;
 }
 
+/* 用户 → 可管理节点范围 */
+.node-scope-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--ink-2);
+}
+
+.scope-label {
+  color: var(--ink-3);
+  flex: 0 0 auto;
+}
+
+.node-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border: 1px solid #b7dcc2;
+  border-radius: 999px;
+  background: #eef7f0;
+  color: #166534;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.7;
+  word-break: break-word;
+}
+
+.scope-edit {
+  margin-left: auto;
+  font-size: 12px;
+  padding: 2px 4px;
+}
+
+.perm-card {
+  max-width: 520px;
+}
+
+.perm-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+.perm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+  margin: 8px 0;
+  padding-right: 2px;
+}
+
+.modal-card label.perm-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--ink);
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.modal-card label.perm-option:hover {
+  border-color: #9aa4ae;
+  background: #f6f7f5;
+}
+
+.modal-card label.perm-option.checked {
+  border-color: #b7dcc2;
+  background: #eef7f0;
+}
+
+.perm-option input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  accent-color: #15803d;
+}
+
+.perm-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.perm-copy b {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.perm-copy small {
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--ink-3);
+  word-break: break-word;
+}
+
+.perm-actions {
+  margin-top: 16px;
+}
+
 .side-role {
   display: inline-block;
   margin-left: 6px;
