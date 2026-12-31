@@ -216,16 +216,21 @@ class Worker:
             return 1
 
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(description="Watchpost 自动更新执行器")
     parser.add_argument("--repo", required=True)
     parser.add_argument("--runtime", required=True)
     parser.add_argument("--state", required=True)
     parser.add_argument("--target", required=True)
-    parser.add_argument("--old", required=True)
+    parser.add_argument("--old", "--from", dest="old", required=True, help="更新前本地提交（--from 为兼容别名）")
     parser.add_argument("--target-version", default="")
     parser.add_argument("--health-timeout", type=float, default=50)
     parser.add_argument("--health-url", default=os.environ.get("WATCHPOST_UPDATE_HEALTH_URL") or "http://127.0.0.1:8099/api/health")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
     args = parser.parse_args(argv)
     return Worker(args).run()
 

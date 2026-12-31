@@ -130,6 +130,20 @@ class UpdateCheckTests(unittest.TestCase):
         self.assertEqual(updater.PROJECT_INFO["blog"], "https://blog.umrc.cn")
         self.assertEqual(updater.PROJECT_INFO["owner"], "balareshe（摆烂人生）")
 
+    def test_backend_worker_command_uses_parser_old_flag(self):
+        # v0.5.0 的真实故障回归：后端曾传 --from，而 worker 只定义了 --old，子进程 argparse 直接退出。
+        cmd = updater.worker_command("python", "worker.py", "repo", "runtime", "state", "target", "oldsha")
+        self.assertIn("--old", cmd)
+        self.assertNotIn("--from", cmd)
+        self.assertEqual(cmd[cmd.index("--old") + 1], "oldsha")
+
+    def test_worker_parser_accepts_old_and_legacy_from_alias(self):
+        base = ["--repo", "r", "--runtime", "rt", "--state", "s", "--target", "t"]
+        args = update_worker.build_parser().parse_args(base + ["--old", "oldsha"])
+        self.assertEqual(args.old, "oldsha")
+        args = update_worker.build_parser().parse_args(base + ["--from", "oldsha2"])
+        self.assertEqual(args.old, "oldsha2")
+
 
 class FakeHealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -228,7 +242,12 @@ class UpdateWorkerIntegrationTests(unittest.TestCase):
     def test_fast_forward_update_success(self):
         url = self.start_health()
         self.write_state("upd_success")
-        code, state = self.run_worker(url)
+        # 走真实 CLI/main（包含 --old 参数解析），与后端子进程调用路径一致
+        code = update_worker.main(["--repo", self.repo, "--runtime", self.runtime, "--state", self.state_path,
+                                   "--target", self.target, "--old", self.old, "--target-version", "2.0.0",
+                                   "--health-url", url, "--health-timeout", "1.5"])
+        with open(self.state_path, encoding="utf-8") as fh:
+            state = json.load(fh)
         self.assertEqual(code, 0, state)
         self.assertEqual(state["phase"], "success")
         self.assertEqual(state["newVersion"], "2.0.0")
@@ -286,6 +305,28 @@ class UpdateWorkerIntegrationTests(unittest.TestCase):
         self.assertIn("远端 main 已更新", state["message"])
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.old)
         self.assertEqual(self.events(), [])  # 没有重启
+
+    def test_start_update_detects_immediate_worker_exit_and_captures_stderr(self):
+        """回归：v0.5.0 子进程参数错误立即退出却无日志、任务永挂 queued。"""
+        real_repo = os.path.abspath(ROOT)
+        original = updater.worker_command
+        updater.worker_command = lambda *a, **k: [sys.executable, "-c", "import sys; sys.stderr.write('probe: bad worker argument\\n'); sys.exit(2)"]
+        try:
+            status = {"updateAvailable": True, "current": {"commit": "c" * 40, "version": "0.5.1", "dirty": False},
+                      "remote": {"sha": "a" * 40, "version": "0.5.2"}}
+            with self.assertRaises(RuntimeError) as ctx:
+                updater.start_update(real_repo, self.runtime, status)
+            self.assertIn("退出码 2", str(ctx.exception))
+        finally:
+            updater.worker_command = original
+        with open(self.state_path, encoding="utf-8") as fh:
+            job = json.load(fh)
+        self.assertEqual(job["phase"], "error")
+        self.assertEqual(job["workerExitCode"], 2)
+        self.assertIsNotNone(job["finishedAt"])
+        self.assertIn("未改动代码", job["message"])
+        with open(os.path.join(self.runtime, "logs", "update-worker.log"), encoding="utf-8") as fh:
+            self.assertIn("probe: bad worker argument", fh.read())
 
 
 if __name__ == "__main__":

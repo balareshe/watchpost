@@ -1,5 +1,7 @@
 # Watchpost 交接文档
 
+> **v0.5.2 更新执行器修复**：v0.5.1 首次实测点击确认暴露启动参数不一致（后端传 `--from`，worker 只收 `--old`），子进程 argparse 退出且 stderr 被丢弃，任务停在 queued；代码/数据未动。v0.5.2 后端统一 `worker_command()` 传 `--old`、worker 接受 `--old/--from`、stdout/stderr 写入 `logs/update-worker.log`、立即异常退出直接标 error。备份、fast-forward、健康校验、合并后失败回滚不变；共 58 项测试。
+>
 > **v0.5.0 系统更新**：管理员侧栏底部固定「系统更新」页（作者信息/AI 辅助声明/仓库与博客链接/更新检测/确认后自动更新）。检测比较本地 git HEAD 与 GitHub main；确认后独立 worker 备份、fetch/ff-only merge、重启运行时并健康校验，失败回滚。自动应用仅 Windows 原生 git 部署；Docker 只检测并给出 `docker compose pull && docker compose up -d`。详见 [docs/UPDATE.md](docs/UPDATE.md)。
 >
 > **v0.4.0 认证变更**：日常登录第二因素改为绑定在成员手机令牌 App 上的标准 TOTP（Google/Microsoft Authenticator、1Password 等，6 位/SHA1/30 秒），扫码绑定、一次一用防重放；服务器不再签发登录令牌，5 位随机码只作一次性绑定/重置邀请。详见 [docs/AUTH.md](docs/AUTH.md)。
@@ -307,6 +309,15 @@ sh deploy/verify.sh <域名>                         # 分组逐项验收
 - token_tool.py 更新为绑定邀请工具：bootstrap/invite/reset/status；保留 login 子命令只为打印弃用提示返回2；输出「绑定邀请码（5位）」并指导扫码+动态码。compose 移除 LOGIN_TOKEN_TTL，新增 MFA_ENROLL_TTL/MFA_ISSUER；.env.example/native start脚本同步。verify.sh 旧的 v0.2 策略检查仍能通过（tokenDigits5/password）；发布后建议扩展检查 mfa digits6。
 - 测试：test_auth_core.py 原 TokenTests 第一个测试改 invite；新增 test_login_purpose_removed；TotpTests 5项含 RFC 8位/默认6位、密钥生成/格式化/otpauth URI、±窗口/重放/下步成功/错误码。全仓 unittest 45 项全绿（v0.3 39 + 新增 TOTP/邀请用途/流程测试 6）。
 - 本机 v0.3→v0.4 升级需一次 CLI reset admin 后真实浏览器扫码绑定+登录验证；自动化测试用 auth_core.totp_at 模拟令牌 App 当前/下一步动态码。测试完应恢复 admin 到未绑定 mfa 状态或明确留出可绑定路径，不能把只存在测试脚本里的 secret 留在正式绑定。最终交付让用户自己扫码。
+
+### v0.5.2 更新启动故障复盘（2026-12-31）
+
+- 现象：本机 v0.5.0 点击确认更新到 v0.5.1 后 POST 202，`run/update-state.json` 停在 `phase:"queued"`、steps为空、无 `logs/update.log`、git仍c0dafb3、health仍0.5.0。没有发生合并，因此不存在需要回滚的代码；数据/会话正常。
+- 根因：`updater.start_update()` 构造 `python -u update_worker.py ... --from <oldsha>`，但 `update_worker.py` argparse 定义的是 `--old`（内部args.old），无 `--from` 别名。子进程启动即 argparse error exit2；旧代码 stdout/stderr均DEVNULL，错误完全丢失；Popen本身成功返回所以初始job queued无人更新。原有集成测试直接实例化Worker(args)绕过了CLI解析，未覆盖后端→子进程命令契约。
+- 修复：新增 `updater.worker_command()` 返回 `--old`，start_update使用；worker argparse `--old,--from` dest old 兼容。start_update将子进程 stdout/stderr追加到 `runtime/logs/update-worker.log`（父关闭自己句柄，子继承），Popen后等0.25s查poll；非0立即把job写 error/finishedAt/workerExitCode/workerLog并抛RuntimeError（API 409），不再永久queued；仍运行的worker继续自行写 update.log/update-state。
+- 回归测试（tests/test_updater.py 现13项，总58）：后端命令必须含--old不含--from；parser接受--old与--from；模拟子进程exit2验证job=error、exitcode2、stderr进入update-worker.log；fast-forward成功集成改为调用真实update_worker.main() CLI而非直接Worker。全仓58测试通过。
+- 发布/恢复注意：v0.5.1远端commit e95b15d是GitHub API直接更新main的提交，本机git fetch因网络reset失败；本地用 `git hash-object -t commit -w --stdin` 重建与远端完全相同的commit对象（GitHub API commit raw author/committer epoch1798714638 +0800，message末尾无换行），然后git reset --hard e95b15d使本地历史与远端对齐，再本地提交v0.5.2。git推送HTTPS不稳时可继续走GitHub Git Data API，但发送message要保留trailing newline、日期用本地committer真实值，API可能规范化导致SHA与本机不同；若不同需同样重建对象或另法同步本地HEAD，否则更新检测会误报/无法ff。
+- 运行态：旧失败job upd_e9ea0e1df8c0a565只读诊断后归档到runtime/logs/update-state-failed-upd_e9ea0e1df8c0a565.json，清除run/update-state.json活动记录，重启本机服务加载v0.5.2。用户管理员绑定会话/业务数据保留。不要把它描述为自动回滚触发：自动回滚仅用于已经git merge之后失败（如新版本启动/健康校验失败），由worker reset --hard旧提交并重启；合并前失败（参数错误/网络/分叉/脏工作区）根本不改代码，无需回滚。
 
 ### v0.5.0 系统更新（2026-12-30）
 

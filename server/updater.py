@@ -272,18 +272,24 @@ def start_update(repo, runtime_dir, status):
         "startedAt": now_iso(), "updatedAt": now_iso(), "finishedAt": None, "steps": [],
     }
     write_job(runtime_dir, job)
-    cmd = [sys.executable, "-u", worker, "--repo", repo, "--runtime", runtime_dir, "--state", state_path,
-           "--target", target, "--from", local.get("commit") or "", "--target-version", remote.get("version") or ""]
+    cmd = worker_command(sys.executable, worker, repo, runtime_dir, state_path, target,
+                         local.get("commit") or "", remote.get("version") or "")
     env = dict(os.environ)
     env["PYTHONUTF8"] = "1"
-    kwargs = {"cwd": repo, "env": env, "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
-              "stderr": subprocess.DEVNULL, "close_fds": True}
+    # 保留 worker 的启动错误输出：参数错误/导入异常等发生在 worker 自己写 update.log 之前，
+    # 必须落到 update-worker.log，否则任务会停在 queued 且没有诊断信息。
+    logs_dir = os.path.join(runtime_dir, "logs")
+    os.makedirs(logs_dir, exist_ok=True)
+    worker_log = os.path.join(logs_dir, "update-worker.log")
+    log_fh = open(worker_log, "a", encoding="utf-8", buffering=1)
+    kwargs = {"cwd": repo, "env": env, "stdin": subprocess.DEVNULL, "stdout": log_fh,
+              "stderr": subprocess.STDOUT, "close_fds": True}
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
     else:
         kwargs["start_new_session"] = True
     try:
-        subprocess.Popen(cmd, **kwargs)
+        proc = subprocess.Popen(cmd, **kwargs)
     except Exception as exc:
         job["phase"] = "error"
         job["message"] = "无法启动更新进程：%s" % exc
@@ -291,5 +297,27 @@ def start_update(repo, runtime_dir, status):
         job["finishedAt"] = job["updatedAt"]
         write_job(runtime_dir, job)
         raise RuntimeError(job["message"])
+    finally:
+        log_fh.close()
+    # 立即退出的子进程（例如参数/导入错误）不再让任务永久停在 queued。
+    time.sleep(0.25)
+    exit_code = proc.poll()
+    if exit_code is not None:
+        latest = read_job(runtime_dir)
+        if exit_code != 0:
+            message = "更新进程启动后立即退出（退出码 %s），未改动代码；详情见 logs/update-worker.log。" % exit_code
+            job.update(phase="error", message=message, updatedAt=now_iso(), finishedAt=now_iso(),
+                       workerExitCode=exit_code, workerLog="logs/update-worker.log")
+            job["steps"].append({"at": job["updatedAt"], "phase": "error", "message": message})
+            write_job(runtime_dir, job)
+            raise RuntimeError(message)
+        if latest and latest.get("jobId") == job["jobId"]:
+            return latest
     _cache.update(at=0.0, repo="", data=None)
-    return job
+    return read_job(runtime_dir) or job
+
+
+def worker_command(python_exe, worker, repo, runtime_dir, state_path, target, old, target_version=""):
+    """构造 worker 命令行（独立函数供测试确认参数名与后端一致）。"""
+    return [python_exe, "-u", worker, "--repo", repo, "--runtime", runtime_dir, "--state", state_path,
+            "--target", target, "--old", old, "--target-version", target_version]

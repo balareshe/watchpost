@@ -1,7 +1,9 @@
-# Watchpost 系统更新（v0.5.0）
+# Watchpost 系统更新（v0.5.0 起，当前 v0.5.2）
 
 管理后台新增 **系统更新** 页面与固定在侧栏最底部的菜单入口（仅管理员可见）。它负责检测官方仓库 `balareshe/watchpost` 的 `main` 是否有新提交，并在管理员**明确确认**后自动更新本机 git 部署。
 
+> **v0.5.2 更新执行器修复**：v0.5.1 首次实测确认更新时暴露了启动缺陷——`updater.start_update()` 给 worker 传 `--from`，而 `update_worker.py` 的 argparse 只定义 `--old`，子进程在 argparse 阶段退出且 stderr 被 DEVNULL 丢弃，任务因此停在 `queued`，没有改任何代码/数据。v0.5.2 修复：后端统一经 `worker_command()` 传 `--old`；worker 保留 `--from` 作为兼容别名；子进程 stdout/stderr 追加到 `logs/update-worker.log`；`start_update()` 短暂检查退出码，立即异常退出直接写 `phase:error` 并让 API 返回错误，不再永久排队。该缺陷发生在任何 git 操作之前，不属于合并后失败，所以当时无需回滚。合并后的健康校验失败自动回滚逻辑仍由下列集成测试覆盖。
+>
 > **v0.5.1 维护更新**：仅递增版本号，用于验证本文描述的更新检测、管理员确认、自动备份、快进合并、重启与健康校验流程；不包含数据或认证变更。
 
 ## 1. 入口与页面
@@ -66,12 +68,14 @@
 
 ## 5. 测试与验收
 
-`tests/test_updater.py`（10 项）：
+`tests/test_updater.py`（13 项）：
 
 - 本地 git 信息/脏检测；本地领先远端不提示降级；GitHub API 模拟有新版本/一致；远端失败友好报错；30 秒缓存与 refresh；本地领先不提示降级；非更新/手动部署拒绝启动；作者/仓库/博客链接常量。
 - Windows 真实集成（临时 git 仓库 + 临时裸远端 + 假健康接口 HTTP 服务，真实运行 `update_worker.Worker.run()`）：
   1. 新提交 `2.0.0` fast-forward 成功：HEAD 到目标、VERSION=2.0.0、调用顺序 `stop→start`、状态经过 preparing/fetching/merging/restarting/verifying/success、备份与 MANIFEST/日志存在。
   2. 新版本健康接口返回错误版本：worker 不成功、自动回滚到旧 HEAD/VERSION=1.0.0、事件 `stop→start→stop→start`、最终 `rolled_back, rolledBack=true`。
   3. 确认后远端又被推进：fetch 校验发现 `origin/main` 不等于 target，直接 error，不改代码、不重启。
+
+v0.5.2 追加三项回归测试：后端 `worker_command()` 必须输出 `--old` 而非 `--from`；worker argparse 同时接受 `--old` 与旧别名 `--from`；模拟子进程立即以退出码 2 结束，确认 `start_update()` 立刻把任务标为 `error`、记录退出码并把 stderr 写入 `logs/update-worker.log`，不再挂起 queued。快进成功集成测试改为走真实 `update_worker.main()` CLI 路径。总计 58 项测试。
 
 浏览器验收（本机 Chrome + CDP）：侧栏「系统更新」固定在底部；管理员可见、普通角色不可见；页面显示当前 v0.5.0、GitHub 最新结果、作者/仓库/博客链接、AI 声明；无 JS 异常；桌面与窄屏无横向溢出。检测到更新时的提示/确认弹窗用受控 API 状态验证渲染，日志任务/成功/回滚状态由单元与组件逻辑 + worker 集成覆盖。
