@@ -83,7 +83,10 @@ class TokenTests(unittest.TestCase):
             self.assertRegex(code, r"^[0-9]{5}$")
             self.assertTrue(auth.token_matches(rec, self.SECRET, code))
             self.assertFalse(auth.token_matches(rec, "another-secret", code))
-            self.assertNotIn(code, str(rec))  # 记录里不含明文
+            # 记录里不含明文：不能有 code 字段或任何字段值等于该码。
+            # （旧断言用 `code not in str(rec)` 会被时间戳/哈希里偶然出现的5位子串误报，例如码17987撞上epoch前缀。）
+            self.assertNotIn("code", rec)
+            self.assertFalse(any(str(value) == code for value in rec.values()))
             seen.add(code)
         self.assertGreater(len(seen), 5)
 
