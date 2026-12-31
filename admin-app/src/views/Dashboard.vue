@@ -89,8 +89,8 @@ onMounted(load);
   <div class="stats">
     <div class="stat">
       <div class="k">当前状态</div>
-      <div class="v" :class="down.length ? 'bad' : 'ok'">{{ down.length ? "异常" : "正常" }}</div>
-      <div class="s">{{ down.length ? down.length + " 个节点异常" : "全部节点正常" }}</div>
+      <div class="v" :class="!rows.length ? '' : (down.length ? 'bad' : 'ok')">{{ !rows.length ? "—" : (down.length ? "异常" : "正常") }}</div>
+      <div class="s">{{ !rows.length ? "尚未添加监控节点" : (down.length ? down.length + " 个节点异常" : "全部节点正常") }}</div>
     </div>
     <div class="stat">
       <div class="k">监控节点</div>

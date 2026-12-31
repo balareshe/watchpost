@@ -1,8 +1,8 @@
-# Watchpost 系统更新（v0.5.0 起，当前 v0.5.2）
+# Watchpost 系统更新（v0.5.0 起，当前 v0.6.0）
 
 管理后台新增 **系统更新** 页面与固定在侧栏最底部的菜单入口（仅管理员可见）。它负责检测官方仓库 `balareshe/watchpost` 的 `main` 是否有新提交，并在管理员**明确确认**后自动更新本机 git 部署。
 
-> **v0.5.3 更新流程复测**：仅递增版本号，用于验证修复后的实际更新链路；可结合下方自动回滚测试了解失败边界。
+> **v0.5.3 更新流程复测**：仅递增版本号，用于验证修复后的实际更新链路；可结合下方自动回滚测试了解失败边界。实际重试已成功完成备份、fetch、fast-forward 合并（本地进入 v0.5.3），但在 `restarting` 阶段，原生 `stop-watchpost.ps1` 的一段通用「清理 Watchpost 子进程」逻辑误杀了同为 status-api 子进程的更新 worker，导致重启中断、未执行成功/回滚收尾。v0.6.0 的本机运行时已把子进程清理限定为 `status-collector` 的 `collect.py` 子进程，保留独立 worker；Git 代码已正确合并，数据/会话未受损。
 >
 > **v0.5.2 更新执行器修复**：v0.5.1 首次实测确认更新时暴露了启动缺陷——`updater.start_update()` 给 worker 传 `--from`，而 `update_worker.py` 的 argparse 只定义 `--old`，子进程在 argparse 阶段退出且 stderr 被 DEVNULL 丢弃，任务因此停在 `queued`，没有改任何代码/数据。v0.5.2 修复：后端统一经 `worker_command()` 传 `--old`；worker 保留 `--from` 作为兼容别名；子进程 stdout/stderr 追加到 `logs/update-worker.log`；`start_update()` 短暂检查退出码，立即异常退出直接写 `phase:error` 并让 API 返回错误，不再永久排队。该缺陷发生在任何 git 操作之前，不属于合并后失败，所以当时无需回滚。合并后的健康校验失败自动回滚逻辑仍由下列集成测试覆盖。
 >
@@ -78,6 +78,6 @@
   2. 新版本健康接口返回错误版本：worker 不成功、自动回滚到旧 HEAD/VERSION=1.0.0、事件 `stop→start→stop→start`、最终 `rolled_back, rolledBack=true`。
   3. 确认后远端又被推进：fetch 校验发现 `origin/main` 不等于 target，直接 error，不改代码、不重启。
 
-v0.5.2 追加三项回归测试：后端 `worker_command()` 必须输出 `--old` 而非 `--from`；worker argparse 同时接受 `--old` 与旧别名 `--from`；模拟子进程立即以退出码 2 结束，确认 `start_update()` 立刻把任务标为 `error`、记录退出码并把 stderr 写入 `logs/update-worker.log`，不再挂起 queued。快进成功集成测试改为走真实 `update_worker.main()` CLI 路径。总计 58 项测试。
+v0.5.2 追加三项回归测试：后端 `worker_command()` 必须输出 `--old` 而非 `--from`；worker argparse 同时接受 `--old` 与旧别名 `--from`；模拟子进程立即以退出码 2 结束，确认 `start_update()` 立刻把任务标为 `error`、记录退出码并把 stderr 写入 `logs/update-worker.log`，不再挂起 queued。快进成功集成测试改为走真实 `update_worker.main()` CLI 路径。当时总计 58 项测试（v0.6.0 新增全新安装空状态 3 项后全仓 61 项）。
 
 浏览器验收（本机 Chrome + CDP）：侧栏「系统更新」固定在底部；管理员可见、普通角色不可见；页面显示当前 v0.5.0、GitHub 最新结果、作者/仓库/博客链接、AI 声明；无 JS 异常；桌面与窄屏无横向溢出。检测到更新时的提示/确认弹窗用受控 API 状态验证渲染，日志任务/成功/回滚状态由单元与组件逻辑 + worker 集成覆盖。

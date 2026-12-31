@@ -4,6 +4,7 @@ import { get, post, patch, del } from "../api";
 import { canWrite } from "../store";
 
 const list = ref([]);
+const loaded = ref(false);
 const msg = ref("");
 const msgOk = ref(false);
 const form = ref({ name: "", url: "", interval: 60 });
@@ -19,6 +20,8 @@ async function load() {
     list.value = (data.nodes || []).sort((a, b) => (a.order || 0) - (b.order || 0));
   } catch (e) {
     note("加载失败：" + e.message, false);
+  } finally {
+    loaded.value = true;
   }
 }
 
@@ -94,7 +97,8 @@ onMounted(load);
 
   <div class="card">
     <h2>显示顺序</h2>
-    <p v-if="!list.length" class="empty">加载中…</p>
+    <p v-if="!loaded" class="empty">加载中…</p>
+    <p v-else-if="!list.length" class="empty">暂无监控节点。可在下方添加自定义节点，或在 Gatus 配置中添加端点。</p>
     <div v-for="(n, i) in list" :key="n.id" class="item">
       <div class="item-h">
         <span v-if="!n.builtin" class="badge custom">自定义</span>

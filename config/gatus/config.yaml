@@ -1,7 +1,7 @@
 # 状态页探针配置（Gatus）
-# 说明：这里的每一项都会出现在状态页上，interval 最小 30s（Gatus 限制 30s–1h）。
-
-# p95 > 2000ms、响应体过小等判定等 /health 接口上线后再补。
+# 全新安装默认不包含任何监控节点：这里没有预置的演示站点或自检端点。
+# 请把下面示例的注释去掉并改成你自己的目标，或在后台「节点」页添加自定义节点（由 watcher 探测）。
+# 每一项启用的端点都会出现在状态页上，interval 最小 30s（Gatus 限制 30s–1h）。
 
 storage:
   type: sqlite
@@ -9,7 +9,6 @@ storage:
   caching: true
   # 每个端点保留最近 2880 条探测结果（30s 间隔 ≈ 24 小时），
   # 默认只有 100 条（30s ≈ 50 分钟），会让前台 24 小时条形图只能看到最近一小段。
-  # 内存/磁盘占用随条数线性增长，5 个端点约 1.4 万行，可忽略。
   maximum-number-of-results: 2880
   # 状态变化事件（START/HEALTHY/UNHEALTHY）默认只留 50 条
   maximum-number-of-events: 500
@@ -17,58 +16,29 @@ storage:
 web:
   port: 8080
 
+# Gatus 要求配置至少包含一个 endpoint；这个内部占位项已禁用：
+# 不发起任何请求、不写入数据库、不会出现在状态页、节点 API 或通知里。
+# 添加你自己的真实端点后，可以保留或删除该占位项。
 endpoints:
-  # ---- 访客面：走 Cloudflare，验的是"用户能不能打开" ----
-  - name: 主站
-    group: 访客面
-    url: https://www.example.com/
-    interval: 30s
-    conditions:
-      - "[STATUS] == 200"
-      - "[RESPONSE_TIME] < 2000"
-
-  - name: 应用
-    group: 访客面
-    url: https://app.example.com/
-    interval: 30s
-    conditions:
-      - "[STATUS] == 200"
-      - "[RESPONSE_TIME] < 2000"
-
-  - name: 根域
-    group: 访客面
-    url: https://example.com/
-    interval: 60s
+  - name: __watchpost_internal_placeholder
+    enabled: false
+    url: http://127.0.0.1:1/
+    interval: 1h
     conditions:
       - "[STATUS] == 200"
 
-  - name: 静态资源
-    group: 访客面
-    url: https://www.example.com/static/notice.js
-    interval: 60s
-    conditions:
-      - "[STATUS] == 200"
-      - "[RESPONSE_TIME] < 1500"
-
-  # ---- 源站直连：绕过 CDN，直接验生产机是否活着 ----
-  - name: 源站
-    group: 源站
-    url: tcp://192.0.2.10:443
-    interval: 30s
-    conditions:
-      - "[CONNECTED] == true"
-
-  # 生产端需要先实现 /health/live 与 /health/ready，并在 nginx 加白名单 location。
-  # - name: portal 存活
-  #   group: 源站
-  #   url: https://status-probe.invalid/health/live   # 换成白名单后的真实地址
-  #   interval: 30s
-  #   conditions:
-  #     - "[STATUS] == 200"
-  #
-  # - name: portal 就绪（DB + storage）
-  #   group: 源站
-  #   url: https://status-probe.invalid/health/ready
-  #   interval: 60s
-  #   conditions:
-  #     - "[STATUS] == 200"
+# ---- 你自己的节点示例（默认全部注释，不会生效）----
+#  - name: 我的主站
+#    group: 线上服务
+#    url: https://www.example.com/
+#    interval: 60s
+#    conditions:
+#      - "[STATUS] == 200"
+#      - "[RESPONSE_TIME] < 2000"
+#
+#  - name: 源站端口
+#    group: 源站
+#    url: tcp://192.0.2.10:443
+#    interval: 60s
+#    conditions:
+#      - "[CONNECTED] == true"

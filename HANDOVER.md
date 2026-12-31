@@ -1,6 +1,8 @@
 # Watchpost 交接文档
 
-> **v0.5.2 更新执行器修复**：v0.5.1 首次实测点击确认暴露启动参数不一致（后端传 `--from`，worker 只收 `--old`），子进程 argparse 退出且 stderr 被丢弃，任务停在 queued；代码/数据未动。v0.5.2 后端统一 `worker_command()` 传 `--old`、worker 接受 `--old/--from`、stdout/stderr 写入 `logs/update-worker.log`、立即异常退出直接标 error。备份、fast-forward、健康校验、合并后失败回滚不变；共 58 项测试。
+> **v0.6.0 零默认监控节点**：新安装与默认 Gatus 配置不再启用任何探针/演示目标（原本地自检「状态页入口/业务接口/探针引擎」全部移除）。Gatus 至少需要一个 endpoint 才能启动，故仅保留禁用的内部占位项 `__watchpost_internal_placeholder`；状态页/后台概览/节点页增加真实空状态。`tests/test_clean_install.py` 防回归，共 61 项测试。
+>
+> **v0.5.2 更新执行器修复**：v0.5.1 首次实测点击确认暴露启动参数不一致（后端传 `--from`，worker 只收 `--old`），子进程 argparse 退出且 stderr 被丢弃，任务停在 queued；代码/数据未动。v0.5.2 后端统一 `worker_command()` 传 `--old`、worker 接受 `--old/--from`、stdout/stderr 写入 `logs/update-worker.log`、立即异常退出直接标 error。备份、fast-forward、健康校验、合并后失败回滚不变。
 >
 > **v0.5.0 系统更新**：管理员侧栏底部固定「系统更新」页（作者信息/AI 辅助声明/仓库与博客链接/更新检测/确认后自动更新）。检测比较本地 git HEAD 与 GitHub main；确认后独立 worker 备份、fetch/ff-only merge、重启运行时并健康校验，失败回滚。自动应用仅 Windows 原生 git 部署；Docker 只检测并给出 `docker compose pull && docker compose up -d`。详见 [docs/UPDATE.md](docs/UPDATE.md)。
 >
@@ -309,6 +311,16 @@ sh deploy/verify.sh <域名>                         # 分组逐项验收
 - token_tool.py 更新为绑定邀请工具：bootstrap/invite/reset/status；保留 login 子命令只为打印弃用提示返回2；输出「绑定邀请码（5位）」并指导扫码+动态码。compose 移除 LOGIN_TOKEN_TTL，新增 MFA_ENROLL_TTL/MFA_ISSUER；.env.example/native start脚本同步。verify.sh 旧的 v0.2 策略检查仍能通过（tokenDigits5/password）；发布后建议扩展检查 mfa digits6。
 - 测试：test_auth_core.py 原 TokenTests 第一个测试改 invite；新增 test_login_purpose_removed；TotpTests 5项含 RFC 8位/默认6位、密钥生成/格式化/otpauth URI、±窗口/重放/下步成功/错误码。全仓 unittest 45 项全绿（v0.3 39 + 新增 TOTP/邀请用途/流程测试 6）。
 - 本机 v0.3→v0.4 升级需一次 CLI reset admin 后真实浏览器扫码绑定+登录验证；自动化测试用 auth_core.totp_at 模拟令牌 App 当前/下一步动态码。测试完应恢复 admin 到未绑定 mfa 状态或明确留出可绑定路径，不能把只存在测试脚本里的 secret 留在正式绑定。最终交付让用户自己扫码。
+
+### v0.6.0 全新安装零默认监控节点（2026-12-31）
+
+- 需求：用户明确新搭建不需要「节点状态」里默认的 `状态页入口 / 业务接口 / 探针引擎` 等自检节点。仓库模板原先还有 `主站/应用/根域/静态资源/源站` 示例（虽为 example.com/保留IP，但会被 Gatus 启用并显示为异常）；本机 native 配置则有三个自检探针。
+- Gatus v5.38.0 实测：`endpoints: []` 会 panic `configuration should contain at least one endpoint or suite`。不能简单清空。验证 `enabled: false` 的 endpoint 可通过配置校验且 watchdog 跳过：独立临时端口监听 `/health` 200、`/api/v1/endpoints/statuses` 返回 `[]`、按名字查 uptime 404、SQLite `endpoints` 表0行/results0/events0。因此 `config/gatus/config.yaml` 仅保留禁用的 `__watchpost_internal_placeholder`（url http://127.0.0.1:1/ interval1h conditions STATUS==200，enabled:false）作为 Gatus 配置占位；不探测、不入库、不显示。所有真实示例仅注释，不生效。
+- 前端空状态：`admin-app/src/views/Dashboard.vue` 零节点当前状态显示「— / 尚未添加监控节点」不再绿色“全部正常”；`Nodes.vue` 增加 loaded ref，加载完零项显示「暂无监控节点…」而非永远“加载中…”（需重新构建web/admin）；公开 `web/app.js renderRows` 零行显示标题「暂无监控节点」、副标题「尚未添加任何监控节点」、列表 `.list-empty` 提示添加目标后展示实时状态/延迟/可用性，不再误报“一切运行正常”。`web/style.css` 新 `.list-empty`，`web/index.html` 资源 ?v=39→40 防缓存。
+- 本机运行时：`watchpost-local/config/gatus/config.yaml` 移除三个启用自检端点，改为同一禁用占位项（保留本地 storage path/web port）。旧 Gatus DB 只含这些自检历史，无业务工单（data incidents0）；停栈后归档整个 `gatus-data` 到 `watchpost-local\update-backups\pre_v060-default-probes-gatus-data-*`（只归档不删除），让 Gatus 用干净 DB 重建。不要直接 rm 用户业务数据。运行后用 Gatus API `[]`、DB endpoints表0行、status-api `/api/nodes` 无内置默认、前台/后台空状态实测。
+- 版本0.6.0：VERSION/server.VERSION/admin package+lock/.env.example/本地忽略的仓库.env WATCHPOST_VERSION。新增 tests/test_clean_install.py 3项：fresh配置仅禁用占位、无启用演示/自检名、空状态文案存在。全仓61项实测全过。
+- **v0.5.3 实际重试补充故障（已在运行时修复）**：用户随后确实点了确认，修复后的 `--old` CLI 正常：update.log 记录 preparing→fetching→merging(v0.5.3)→restarting，git HEAD 到08e0752、备份完整。但 worker 调 stop-watchpost.ps1 后在 restarting 停住且无进程。根因：旧 stop 脚本对每个记录的 pid 都先杀其命令行匹配 watchpost 的直接子进程；worker 是 status-api 的子进程（DETACHED 只影响控制台/进程组，不改变 ParentProcessId），于是被误杀，当然无法 start/health收尾。修复本机运行时 stop-watchpost.ps1：只有 `$name -eq 'status-collector'` 才清理其 `collect.py` 子进程，绝不按宽泛 watchpost 匹配杀 status-api 子进程。旧任务 upd_2881f147c6b96354 归档 logs/update-state-failed-upd_2881f147c6b96354.json，栈用v0.6.0手动拉起。教训：进程内自更新需要外部守护/真正独立进程；跨父进程强杀时需以实际进程树验证，不能只看 DETACHED 标志。以后发新版本可真实重测成功路径，验证 stop→start→verifying→success。
+- 本机清理实测：停栈后旧 gatus-data 归档到 `watchpost-local/update-backups/pre_v060-default-probes-gatus-data-20261231-192038`，旧 runtime gatus config 备份 `pre_v060-runtime-gatus-config-20261231-192038.yaml`。新 Gatus DB endpoints/results/events/uptimes 全0，`/api/v1/endpoints/statuses=[]`、`/api/nodes={"nodes":[]}`、status.json `days={},series={},incidents=[]`。真实Chrome159管理员临时绑定测试（后恢复原mfa/会话）：公开页标题「暂无监控节点」、列表空提示、390px无横向溢出；后台概览当前状态「—/尚未添加监控节点」，节点卡片「暂无节点」；节点页提示添加且不再加载中；JS/网络错误0；三个页面均不含旧默认名/内部占位名/误报正常。恢复原始data/sessions后health0.6.0、admin mfaEnabled=true、sessions163字节、runState不存在。截图previews/no-default-nodes-public.png、-admin-dashboard.png、-admin-nodes.png。
 
 ### v0.5.2 更新启动故障复盘（2026-12-31）
 

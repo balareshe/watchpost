@@ -247,6 +247,14 @@
   }
 
   function renderRows(rows, now) {
+    if (!rows.length) {
+      headEl.textContent = "暂无监控节点";
+      headEl.className = "";
+      subEl.textContent = "尚未添加任何监控节点";
+      listEl.innerHTML = '<div class="list-empty"><strong>这里还没有可显示的节点</strong>添加监控目标后，会在这里展示实时状态、延迟与可用性。</div>';
+      updEl.textContent = "更新于 " + new Date(now).toLocaleTimeString("zh-CN", { hour12: false });
+      return;
+    }
     var down = 0, major = 0, warn = 0;
     rows.forEach(function (r) {
       if (r.state === "down") down++;

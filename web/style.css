@@ -61,6 +61,20 @@ h1.bad { color: var(--down); }
 
 .list { border-top: 1px solid var(--line); }
 
+.list-empty {
+  padding: 24px 0;
+  color: var(--ink-3);
+  font-size: 12px;
+  line-height: 1.7;
+}
+.list-empty strong {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--ink-2);
+  font-size: 14px;
+  font-weight: 500;
+}
+
 .row {
   padding: 12px 0 10px;
   border-bottom: 1px solid var(--line);
