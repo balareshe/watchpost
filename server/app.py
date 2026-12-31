@@ -25,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import auth_core as auth
 import mail_templates as mailtmpl
 import updater
+import retention
 
 DATA = os.environ.get("DATA_FILE", "/data/status-data.json")
 TOKEN = (os.environ.get("ADMIN_TOKEN") or "").strip()
@@ -79,6 +80,7 @@ EMAIL_CODE_TTL = 600
 EMAIL_CODE_RESEND = 60
 EMAIL_CODE_MAX_PER_HOUR = 5
 EMAIL_REMINDER_SEC = 3600
+RETENTION_SWEEP_SEC = 6 * 3600
 LOGIN_FAIL_LIMIT = 5
 LOGIN_FAIL_WINDOW = 900
 MAX_EMAIL_CHANGES_PER_HOUR = 5
@@ -132,6 +134,26 @@ def load():
     if not isinstance(data.get("mfaEnrollments"), list):
         data["mfaEnrollments"] = []
     return data
+
+
+def retention_sweep_once():
+    """后台自动保留策略（业务侧）：清理已恢复超90天的工单记录；无手动清理接口。"""
+    with LOCK:
+        data = load()
+        removed = retention.prune_old_incidents(data)
+        if removed:
+            save(data)
+            print("[retention] 自动清理已恢复超过 %d 天的工单记录 %d 条" % (retention.RETENTION_DAYS, removed), flush=True)
+    return removed
+
+
+def retention_worker():
+    while True:
+        try:
+            retention_sweep_once()
+        except Exception as exc:
+            print("[retention] 自动清理工单记录失败：%r（下一轮重试）" % (exc,), flush=True)
+        time.sleep(RETENTION_SWEEP_SEC)
 
 
 def save(data):
@@ -1891,4 +1913,7 @@ if __name__ == "__main__":
         print("[auth] schema migration failed: %r" % (exc,), flush=True)
     if not TOKEN:
         print("[auth] 警告：ADMIN_TOKEN 未设置，令牌工具与管理接口将不可用", flush=True)
+    # 后台自动保留 90 天记录；只有定时清理，不提供任何手动清理入口。
+    print("[retention] 后台自动保留策略已启动：记录保留 %d 天，每 %d 小时自动清理；不提供手动清理入口" % (retention.RETENTION_DAYS, RETENTION_SWEEP_SEC // 3600), flush=True)
+    threading.Thread(target=retention_worker, name="retention-worker", daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

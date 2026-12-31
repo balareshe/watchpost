@@ -7,11 +7,13 @@ storage:
   type: sqlite
   path: /data/data.db
   caching: true
-  # 每个端点保留最近 2880 条探测结果（30s 间隔 ≈ 24 小时），
-  # 默认只有 100 条（30s ≈ 50 分钟），会让前台 24 小时条形图只能看到最近一小段。
-  maximum-number-of-results: 2880
-  # 状态变化事件（START/HEALTHY/UNHEALTHY）默认只留 50 条
-  maximum-number-of-events: 500
+  # Watchpost 记录保留策略固定 90 天，由后台 collector 每轮按时间自动清理超期原始记录；
+  # Gatus 自己的条数上限只是防止后台清理前提前淘汰的缓冲：30s 探针 × 90 天 = 259200 条/端点，
+  # 这里设 260000 留约半天余量。Gatus API 默认每页仍只返回 50 条，不会把全部历史塞给前端。
+  # 注意：每个启用端点会保留 90 天原始结果与条件明细，节点越多/间隔越短，磁盘占用越大。
+  maximum-number-of-results: 260000
+  # 状态变化事件同样至少保留 90 天所需的条数，由后台按时间清理。
+  maximum-number-of-events: 260000
 
 web:
   port: 8080

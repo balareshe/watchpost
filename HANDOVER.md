@@ -1,6 +1,8 @@
 # Watchpost 交接文档
 
-> **v0.6.0 零默认监控节点**：新安装与默认 Gatus 配置不再启用任何探针/演示目标（原本地自检「状态页入口/业务接口/探针引擎」全部移除）。Gatus 至少需要一个 endpoint 才能启动，故仅保留禁用的内部占位项 `__watchpost_internal_placeholder`；状态页/后台概览/节点页增加真实空状态。`tests/test_clean_install.py` 防回归，共 61 项测试。
+> **v0.7.0 记录保留 90 天自动清理**：Gatus 原始结果/条件/事件/uptime 超过90天由 collector 自动删除；新增 `watchpost_daily_uptime` 日归档补足 Gatus uptime 仅约30天，`status.json` 的 days/dayEndpoints 读归档；自定义节点每日记录 `state/nodes-history.json` 保留90天；status-api 后台每6小时清理已恢复超90天工单。**无任何手动清理按钮/API**；未恢复工单与业务配置不删。详见 [docs/RETENTION.md](docs/RETENTION.md)。
+>
+> **v0.6.0 零默认监控节点**：新安装与默认 Gatus 配置不再启用任何探针/演示目标（原本地自检「状态页入口/业务接口/探针引擎」全部移除）。Gatus 至少需要一个 endpoint 才能启动，故仅保留禁用的内部占位项 `__watchpost_internal_placeholder`；状态页/后台概览/节点页增加真实空状态。`tests/test_clean_install.py` 防回归。
 >
 > **v0.5.2 更新执行器修复**：v0.5.1 首次实测点击确认暴露启动参数不一致（后端传 `--from`，worker 只收 `--old`），子进程 argparse 退出且 stderr 被丢弃，任务停在 queued；代码/数据未动。v0.5.2 后端统一 `worker_command()` 传 `--old`、worker 接受 `--old/--from`、stdout/stderr 写入 `logs/update-worker.log`、立即异常退出直接标 error。备份、fast-forward、健康校验、合并后失败回滚不变。
 >
@@ -54,6 +56,9 @@
 | `server/mail_templates.py` | 响应式 HTML + 纯文本邮件模板（验证码/重置/事件/测试） | 所有外发邮件外观与转义 |
 | `server/token_tool.py` | 本机绑定邀请工具 CLI（bootstrap/invite/reset/status；login 已弃用只提示），已 COPY 进镜像 `/app/` | 令牌 App 首绑与找回 |
 | `server/updater.py` | 更新检测（GitHub API/回退 ls-remote）、30s 缓存、本机领先判断、任务状态读取、启动独立 worker | 系统更新页/API |
+| `server/retention.py` | 90天自动保留：Gatus日归档/超期清理、已恢复工单清理、自定义节点日记录工具 | 记录保留 |
+| `docs/RETENTION.md` | 保留范围/触发周期/为什么需日归档/容量/无手动清理/测试 | 记录保留维护 |
+| `tests/test_retention.py` | 90天边界清理、归档增量覆盖、collector真实输出、工单清理、自定义节点历史5项 | CI backend |
 | `server/update_worker.py` | 自动更新 worker：备份→fetch→ff-only merge→重启运行时→健康校验→失败 reset --hard 回滚 | 自动应用 |
 | `docs/UPDATE.md` | v0.5 系统更新入口/API/worker 阶段/备份回滚/边界/测试 | 系统更新维护 |
 | `tests/test_updater.py` | 检测逻辑单测 + Windows 临时 git/裸远端/假健康服务真 worker 成功/回滚/远端推进集成测试 | CI backend |
@@ -311,6 +316,21 @@ sh deploy/verify.sh <域名>                         # 分组逐项验收
 - token_tool.py 更新为绑定邀请工具：bootstrap/invite/reset/status；保留 login 子命令只为打印弃用提示返回2；输出「绑定邀请码（5位）」并指导扫码+动态码。compose 移除 LOGIN_TOKEN_TTL，新增 MFA_ENROLL_TTL/MFA_ISSUER；.env.example/native start脚本同步。verify.sh 旧的 v0.2 策略检查仍能通过（tokenDigits5/password）；发布后建议扩展检查 mfa digits6。
 - 测试：test_auth_core.py 原 TokenTests 第一个测试改 invite；新增 test_login_purpose_removed；TotpTests 5项含 RFC 8位/默认6位、密钥生成/格式化/otpauth URI、±窗口/重放/下步成功/错误码。全仓 unittest 45 项全绿（v0.3 39 + 新增 TOTP/邀请用途/流程测试 6）。
 - 本机 v0.3→v0.4 升级需一次 CLI reset admin 后真实浏览器扫码绑定+登录验证；自动化测试用 auth_core.totp_at 模拟令牌 App 当前/下一步动态码。测试完应恢复 admin 到未绑定 mfa 状态或明确留出可绑定路径，不能把只存在测试脚本里的 secret 留在正式绑定。最终交付让用户自己扫码。
+
+### v0.7.0 记录保留90天与后台自动清理（2026-12-31）
+
+- 需求：「加一个自动清理 保存90天记录 90天以后的自动清理后台，不可手动清理」。保留期固定90天（`server/retention.py::RETENTION_DAYS=90`），不新增任何手动清理的 UI、HTTP API 或 CLI。范围：监控历史（Gatus原始结果/条件明细/事件/小时uptime、自建每日归档、自定义节点每日记录）和业务中已恢复超90天工单；未恢复工单、缺恢复时间旧记录、公告/维护/用户/设置/节点配置、备份/更新记录均不删。
+- Gatus v5.38.0源码事实：`endpoint_results/endpoint_events`按条数淘汰，旧配置2880/500只约24h；`endpoint_uptimes`硬编码约30天删除，不能配置90天。API默认每页50条与最大条数无关。故 `config/gatus/config.yaml` 将 `maximum-number-of-results: 260000`、`maximum-number-of-events: 260000` 仅作超过90天(30s=259200条)的缓冲，不把清理交给条数；真正删除按时间由后台。
+- `server/retention.py`：
+  * `sync_daily_archive(con,names,now)` 建同库 `watchpost_daily_uptime(endpoint_name,day,up,total PK)` 与 `watchpost_retention_meta`。首次(meta archive_last_sync不存在)完整回填原始结果；并把 `endpoint_uptimes` 里早于/等于原始最早本地日的旧历史补种（旧配置raw约24h而uptime约30d，避免升级丢原有日历史）；之后增量每轮至少从本地昨天00:00起覆盖UPSERT最近两天并补长期停机缺口，不重复累加。只归档不删。`read_daily_archive`返回days/dayEndpoints形状。
+  * `cleanup_gatus(con,now)` 对每个endpoint：先删超期结果的conditions（子查询result ids），再删超期results、events(timestamp文本前缀比较UTC)、uptime(hour_unix_timestamp<cutoff epoch)；归档 `day < cutoff本地日` 删除。幂等，返回 counts。无VACUUM不保证文件缩小。Gatus连接自身会删uptime，但raw99天内由这里清。
+  * `prune_old_incidents(data,now)` 只删status==resolved且`resolvedAt||updatedAt`可解析并早于now-90天的incidents；未恢复/无时间保留。`record_custom_sample/prune_custom_history/load_custom_history/save_custom_history` 管理 `nodes-history.json` 每日聚合。
+- `collector/collect.py` import retention（Docker /app与native ../server路径兼容）；在构建probe_by_result/事件状态机之后、导出之前调用sync→cleanup→read_daily_archive；`days/dayEndpoints`改用归档不再读Gatus uptime。失败打retention warning不阻断导出；日志 `retention: archive=... removed=...`。自动触发=collector每120秒每轮；Docker status-collector循环/native collector-loop都不变。
+- `server/watch.py` import retention；`NODES_HISTORY=STATE_DIR/nodes-history.json`。`sync_nodes`每探测一个启用自定义节点就`record_custom_sample`当天up/total，保存state后prune_custom_history(90天)并原子save；`nodes.json`每节点新增`daily`字段（前端不必须用）。原始采样数组仍只24h/最近50，避免JSON膨胀；节点删除后历史文件按90天自然消失。
+- `server/app.py` import retention；`RETENTION_SWEEP_SEC=6*3600`；`retention_sweep_once()`在LOCK内load/prune/save并打印`[retention]...`，`retention_worker()`循环异常下一轮重试；main启动daemon线程。没有新增路由/按钮/CLI。`Dockerfile` COPY加retention.py，CI py_compile加retention.py。updater备份未含gatus DB（原本只config），80MB级保留数据不应每次备份；升级归档仍按UPDATE.md。
+- 文档：新docs/RETENTION.md全面说明范围/触发/归档/容量/测试/无手动入口；README顶部v0.7.0+导航；USAGE更新节点历史与FAQ；版本0.7.0（VERSION/server.VERSION/admin package+lock/.env.example/本地watchpost\.env）。admin UI本次无改动无需重建。
+- 测试新增tests/test_retention.py 5项（总66）：固定NOW合成Gatus表，清理91天前2结果+2conditions+1event+1old uptime+2daily行，保留89天/近期/31天仅uptime历史；第二次清理全0幂等；增量新增同日后归档up/total覆盖不重复；真实collect.py跑test_health_rules合成DB日志含retention且status.json days/dayEndpoints非空来自归档；工单只删已恢复超90天2条(自动/手工各一)，保留89天/未恢复/缺时间及其他集合；自定义节点91天行清、今日up=1total=2并文件roundtrip。
+- 本机验证：更新runtime gatus config为260000/260000并重启v0.7.0（5进程正常、health version0.7.0）。collector每120秒日志 `retention: archive={'rows': 0, 'mode': 'full'} ...` 后转 `incremental`，Gatus净库已自动创建 `watchpost_daily_uptime` 空表与 `watchpost_retention_meta archive_last_sync`；status.json仍空days/series（零节点）。watcher已生成 `state/nodes-history.json={"nodes":{}}`。隔离临时status-api DATA（port18300）放入自动/手工旧记录：启动日志打印保留策略启动，i-old(91天前resolved)自动删除，i-keep(10天前resolved)/i-open(91天未恢复)与公告保留，健康接口正常；测试目录已清理。全仓66项测试通过。运行态不提供手动清理菜单/API/CLI。
 
 ### v0.6.0 全新安装零默认监控节点（2026-12-31）
 

@@ -27,6 +27,7 @@ for _candidate in (os.path.join(_HERE, "..", "server"), _HERE):
     if os.path.isdir(_candidate) and _candidate not in sys.path:
         sys.path.insert(0, _candidate)
 import health_rules as rules  # noqa: E402
+import retention  # noqa: E402
 
 DB = sys.argv[1] if len(sys.argv) > 1 else "/data/data.db"
 OUT = sys.argv[2] if len(sys.argv) > 2 else "/out/status.json"
@@ -174,17 +175,19 @@ def main():
             "endpoints": {inc["endpoint"]},
         })
 
-    # ---- 每日可用率（来自 Gatus 的小时聚合）----
-    days = {}
-    for r in con.execute(
-        "SELECT hour_unix_timestamp, total_executions, successful_executions FROM endpoint_uptimes"
-    ):
-        day = dt.datetime.fromtimestamp(r["hour_unix_timestamp"], TZ).strftime("%Y-%m-%d")
-        bucket = days.setdefault(day, {"up": 0, "total": 0})
-        bucket["up"] += int(r["successful_executions"] or 0)
-        bucket["total"] += int(r["total_executions"] or 0)
-
     now = dt.datetime.now(TZ)
+    # ---- 90 天自动保留：原始明细归档为每日记录，再由后台清理超期数据 ----
+    # Gatus 自带的 endpoint_uptimes 约 30 天就会淘汰，所以 days/dayEndpoints 改读我们自己的
+    # watchpost_daily_uptime（从原始 endpoint_results 增量汇总，保留 90 天）。
+    try:
+        arch = retention.sync_daily_archive(con, names, now)
+        cleaned = retention.cleanup_gatus(con, now)
+        days, day_endpoints = retention.read_daily_archive(con)
+        print("retention: archive=%s removed=%s" % (arch, cleaned), flush=True)
+    except Exception as exc:
+        # 清理失败不能阻断状态页导出；下一轮 collector 自动重试。
+        print("retention warning: %r" % (exc,), flush=True)
+        days, day_endpoints = {}, {}
     incidents = []
     for item in merged[-100:]:
         end = item["end"] or now
@@ -238,19 +241,6 @@ def main():
             cell["total"] += 1
             if r["success"]:
                 cell["ok"] += 1
-
-    # ---- 每天 × 每个组件的可用率（供日历点击后的明细）----
-    day_endpoints = {}
-    for r in con.execute(
-        "SELECT endpoint_id, hour_unix_timestamp, total_executions, successful_executions FROM endpoint_uptimes"
-    ):
-        name = names.get(r["endpoint_id"])
-        if name is None:
-            continue
-        day = dt.datetime.fromtimestamp(r["hour_unix_timestamp"], TZ).strftime("%Y-%m-%d")
-        bucket = day_endpoints.setdefault(day, {}).setdefault(name, {"up": 0, "total": 0})
-        bucket["up"] += int(r["successful_executions"] or 0)
-        bucket["total"] += int(r["total_executions"] or 0)
 
     # ---- 演示数据层：web/data/demo.json 存在时合并进去（删掉文件即恢复真实数据）----
     demo_path = os.path.join(os.path.dirname(OUT), "demo.json")

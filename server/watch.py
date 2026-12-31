@@ -29,6 +29,7 @@ import urllib.request
 from xml.sax.saxutils import escape
 
 import health_rules as rules
+import retention
 
 GATUS = os.environ.get("GATUS_URL", "http://gatus:8080").rstrip("/")
 API = os.environ.get("API_URL", "http://status-api:8099").rstrip("/")
@@ -36,6 +37,7 @@ TOKEN = (os.environ.get("ADMIN_TOKEN") or "").strip()
 WEB = os.environ.get("WEB_DIR", "/web")
 STATE_DIR = os.environ.get("STATE_DIR", "/state")
 NODES_STATE = os.path.join(STATE_DIR, "nodes.json")
+NODES_HISTORY = os.path.join(STATE_DIR, "nodes-history.json")
 SITE = os.environ.get("SITE_URL", "https://status.example.com")
 FAIL_THRESHOLD = int(os.environ.get("FAIL_THRESHOLD", "1"))
 RECOVER_THRESHOLD = int(os.environ.get("RECOVER_THRESHOLD", "3"))
@@ -261,6 +263,7 @@ def sync_nodes(nodes=None):
             return
 
     state = load_state()
+    history = retention.load_custom_history(NODES_HISTORY)
     now = time.time()
 
     for node in nodes:
@@ -268,11 +271,18 @@ def sync_nodes(nodes=None):
             continue
         ok, code, ms = probe(node["url"])
         state.setdefault(node["id"], []).append([now, 1 if ok else 0, ms, code])
+        retention.record_custom_sample(history, node["id"], now, ok)
 
     for key in list(state):
         state[key] = [s for s in state[key] if s[0] > now - 86400]
 
     save_state(state)
+    # 原始采样只留最近 24h 供前台时间轴；另存按日聚合的 90 天记录，超期自动清理。
+    try:
+        retention.prune_custom_history(history, now=dt.datetime.fromtimestamp(now, TZ))
+        retention.save_custom_history(NODES_HISTORY, history)
+    except OSError as exc:
+        log("保存自定义节点90天记录失败: %r" % (exc,))
 
     step = 86400 / 96
     out = {"generatedAt": dt.datetime.now(TZ).isoformat(timespec="seconds"), "nodes": []}
@@ -303,6 +313,8 @@ def sync_nodes(nodes=None):
             "bars": buckets,
             # 最近 50 次逐次探测，供前台「详情」使用
             "recent": [[int(ts), ok, ms, code] for ts, ok, ms, code in samples[-50:]],
+            # 90 天每日可用记录（自动清理超期项；前端当前仅使用最近24h的 bars）
+            "daily": history.get("nodes", {}).get(str(node["id"]), {}),
         })
 
     target = os.path.join(WEB, "data", "nodes.json")
